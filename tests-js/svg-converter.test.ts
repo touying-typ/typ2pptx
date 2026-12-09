@@ -390,6 +390,119 @@ describe('portable SVG to DrawingML conversion', () => {
     expect(result.drawingMl).toMatch(/<a:srgbClr val="FF0000"><a:alpha val="20000"\/>/u)
   })
 
+  test('does not reorder interleaved shapes to make a vector group', () => {
+    const result = convertSvgToDrawingMl(`
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <defs><symbol id="glyph"><rect width="20" height="20"/></symbol></defs>
+        <use href="#glyph" fill="red"/>
+        <rect width="20" height="20" fill="blue"/>
+        <use href="#glyph" fill="green"/>
+      </svg>
+    `, { vectorGroups: [{ id: 'formula', kind: 'math', x: 0, y: 0, width: 20, height: 20 }] })
+    expect(result.nativeShapeCount).toBe(3)
+    expect(result.drawingMl).not.toContain('<p:grpSp>')
+    const colors = [...result.drawingMl.matchAll(/<a:srgbClr val="([0-9A-F]+)"/gu)]
+      .map((match) => match[1])
+    expect(colors).toEqual(['FF0000', '0000FF', '008000'])
+  })
+
+  test('preserves ordinary nested SVG viewports instead of flattening them', async () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 80">
+      <svg x="20" y="30" width="20" height="20" viewBox="0 0 10 10">
+        <rect width="10" height="10" fill="red"/>
+      </svg>
+    </svg>`
+    const result = convertSvgToDrawingMl(svg)
+    expect(result.nativeShapeCount).toBe(0)
+    expect(result.unsupportedElementCount).toBe(1)
+    expect(result.residualSvg).toContain('viewBox="0 0 10 10"')
+    const wasm = readFileSync(createRequire(import.meta.url).resolve('@resvg/resvg-wasm/index_bg.wasm'))
+    const rasterize = createResvgWasmRasterizer(wasm)
+    const render = (source: string) => rasterize({ svg: source, width: 100, height: 80 })
+    expect(await render(result.residualSvg)).toBe(await render(svg))
+    const flattened = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 80">' +
+      '<rect width="10" height="10" fill="red"/></svg>'
+    expect(await render(result.residualSvg)).not.toBe(await render(flattened))
+  })
+
+  test('keeps composited group opacity intact for overlapping leaves and expanded references', async () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 60">
+      <defs><g id="overlaps">
+        <rect width="20" height="20" fill="red"/>
+        <rect x="10" width="20" height="20" fill="blue"/>
+      </g></defs>
+      <g opacity="50%">
+        <rect width="20" height="20" fill="red"/>
+        <rect x="10" width="20" height="20" fill="blue"/>
+      </g>
+      <g transform="translate(40 0)" opacity="0.5"><use href="#overlaps"/></g>
+    </svg>`
+    const result = convertSvgToDrawingMl(svg)
+    expect(result.nativeShapeCount).toBe(0)
+    expect(result.residualSvg).toContain('opacity="50%"')
+    expect(result.residualSvg).toContain('<use href="#overlaps"')
+    const wasm = readFileSync(createRequire(import.meta.url).resolve('@resvg/resvg-wasm/index_bg.wasm'))
+    const rasterize = createResvgWasmRasterizer(wasm)
+    const render = (source: string) => rasterize({ svg: source, width: 100, height: 60 })
+    expect(await render(result.residualSvg)).toBe(await render(svg))
+    const flattened = svg.replace(
+      /<g opacity="50%">([\s\S]*?)<\/g>/u,
+      (_, children: string) => '<g>' + children.replaceAll(/<rect /gu, '<rect opacity="50%" ') + '</g>'
+    )
+    expect(await render(result.residualSvg)).not.toBe(await render(flattened))
+  })
+
+  test('preserves independent rounded-rectangle radii using native curve geometry', () => {
+    const rectangle = (attributes: string) => convertSvgToDrawingMl(
+      `<svg xmlns="http://www.w3.org/2000/svg"><rect width="100" height="20" ${attributes}/></svg>`,
+      { emuPerUnit: 100 }
+    )
+    const shallow = rectangle('rx="1"')
+    const capsule = rectangle('rx="10"')
+    const elliptical = rectangle('rx="10" ry="3" transform="rotate(15)"')
+    for (const result of [shallow, capsule, elliptical]) {
+      expect(result.nativeShapeCount).toBe(1)
+      expect(result.drawingMl).toContain('<a:custGeom>')
+      expect(result.drawingMl.match(/<a:cubicBezTo>/gu)).toHaveLength(4)
+      expect(result.residualHasVisualContent).toBe(false)
+    }
+    expect(shallow.drawingMl).toContain('<a:moveTo><a:pt x="100" y="0"/>')
+    expect(capsule.drawingMl).toContain('<a:moveTo><a:pt x="1000" y="0"/>')
+    expect(rectangle('rx="25%"').nativeShapeCount).toBe(0)
+    expect(rectangle('rx="100" ry="100"').drawingMl).toContain(
+      '<a:moveTo><a:pt x="5000" y="0"/>'
+    )
+    expect(rectangle('rx="0" ry="3"').drawingMl).toContain('<a:prstGeom prst="rect"')
+  })
+
+  test('retains nondefault radial-gradient geometry while converting the centered default', () => {
+    const result = convertSvgToDrawingMl(`
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <radialGradient id="default">
+            <stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/>
+          </radialGradient>
+          <radialGradient id="centered" href="#default" cx="50%" cy="0.5" r=".5"/>
+          <radialGradient id="offcenter" href="#default" cx="10%" cy="10%" r="20%"/>
+          <radialGradient id="small" href="#default" r="20%"/>
+          <radialGradient id="focal" href="#default" fx="20%"/>
+        </defs>
+        <rect width="20" height="20" fill="url(#default)"/>
+        <rect x="25" width="20" height="20" fill="url(#centered)"/>
+        <rect x="50" width="20" height="20" fill="url(#offcenter)"/>
+        <rect x="75" width="20" height="20" fill="url(#small)"/>
+        <rect x="100" width="20" height="20" fill="url(#focal)"/>
+      </svg>
+    `)
+    expect(result.nativeShapeCount).toBe(2)
+    expect(result.unsupportedElementCount).toBe(3)
+    expect(result.drawingMl.match(/<a:gradFill/gu)).toHaveLength(2)
+    for (const id of ['offcenter', 'small', 'focal']) {
+      expect(result.residualSvg).toContain(`fill="url(#${id})"`)
+    }
+    expect(result.residualSvg).not.toContain('fill="url(#default)"')
+  })
+
   test('rejects XML with parser errors or external use references', () => {
     expect(() => convertSvgToDrawingMl('<svg><path></svg>')).toThrow('invalid SVG')
     expect(() => convertSvgToDrawingMl(`

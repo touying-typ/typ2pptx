@@ -222,10 +222,17 @@ function processElement(
       return retainResidual(element, countVisualLeaves(element),
         'A referenced SVG container remains intact in the fallback layer.', state, mutate)
     }
-    if (referenceRoot && (tag === 'symbol' || tag === 'svg') &&
-      ['viewBox', 'width', 'height', 'x', 'y'].some((name) => element.hasAttribute(name))) {
+    if ((tag === 'svg' && element !== state.document.documentElement) ||
+      (referenceRoot && tag === 'symbol' &&
+        ['viewBox', 'width', 'height', 'x', 'y'].some((name) => element.hasAttribute(name)))) {
       return retainResidual(element, Math.max(1, countVisualLeaves(element)),
-        'An SVG reference with its own viewport remains in the fallback layer.', state, mutate)
+        'A nested SVG viewport remains in the fallback layer.', state, mutate)
+    }
+    // SVG applies container opacity after compositing its children. Flattening
+    // alpha into several painted leaves is incorrect when they overlap.
+    if (style.opacity > 0 && style.opacity < 1 && countVisualLeaves(element) > 1) {
+      return retainResidual(element, countVisualLeaves(element),
+        'Composited SVG group opacity remains in the fallback layer.', state, mutate)
     }
     processChildren(element, context, state, mutate)
     return !hasVisualContent(element)
@@ -524,22 +531,45 @@ function rectangleGeometry(
   const width = finiteAttribute(element, 'width', 0)
   const height = finiteAttribute(element, 'height', 0)
   if (width <= 0 || height <= 0) return null
-  const rxSource = element.getAttribute('rx')
-  const rySource = element.getAttribute('ry')
-  const rx = rxSource ? finiteAttribute(element, 'rx', 0) : rySource ? finiteAttribute(element, 'ry', 0) : 0
-  const ry = rySource ? finiteAttribute(element, 'ry', 0) : rx
+  const rxSource = presentationValue(element, 'rx')
+  const rySource = presentationValue(element, 'ry')
+  // Percentage and other CSS lengths require viewport/style resolution.
+  const numericRadius = (value: string | null): number | null => {
+    if (value === null) return 0
+    if (!/^[+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?(?:px)?$/iu.test(value.trim())) return null
+    const radius = Number.parseFloat(value)
+    return Number.isFinite(radius) ? radius : null
+  }
+  const rxValue = numericRadius(rxSource ?? rySource)
+  const ryValue = numericRadius(rySource ?? rxSource)
+  if (rxValue === null || ryValue === null) return null
+  const rx = Math.min(rxValue, width / 2)
+  const ry = Math.min(ryValue, height / 2)
+  if (rx > 0 && ry > 0) {
+    // Use elliptical SVG arcs rather than PowerPoint's fixed roundRect preset.
+    // This preserves independent radii and their transformation with the shape.
+    const right = x + width
+    const bottom = y + height
+    const corner = `A ${rx} ${ry} 0 0 1`
+    return customPath(
+      `M ${x + rx} ${y} H ${right - rx} ${corner} ${right} ${y + ry} ` +
+      `V ${bottom - ry} ${corner} ${right - rx} ${bottom} ` +
+      `H ${x + rx} ${corner} ${x} ${bottom - ry} ` +
+      `V ${y + ry} ${corner} ${x + rx} ${y} Z`,
+      matrix, emuPerUnit, 'SVG rectangle'
+    )
+  }
   if (isAxisAligned(matrix)) {
     const [left, top] = applyMatrix(matrix, x, y)
     const [right, bottom] = applyMatrix(matrix, x + width, y + height)
     const shapeWidth = Math.abs(right - left)
     const shapeHeight = Math.abs(bottom - top)
-    const preset = rx > 0 && ry > 0 ? 'roundRect' : 'rect'
     return {
       x: Math.min(left, right),
       y: Math.min(top, bottom),
       width: shapeWidth,
       height: shapeHeight,
-      xml: `<a:prstGeom prst="${preset}"><a:avLst/></a:prstGeom>`,
+      xml: '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>',
       name: 'SVG rectangle'
     }
   }
@@ -642,11 +672,15 @@ function groupedDrawingMl(
         centerX >= group.x && centerX <= group.x + group.width &&
         centerY >= group.y && centerY <= group.y + group.height
       ) {
-        membership.set(shapeIndex, groupIndex)
         members.push(shapeIndex)
       }
     }
-    if (members.length > 0) membersByGroup.set(groupIndex, members)
+    // A group is a single item in DrawingML paint order. Do not move a later
+    // glyph ahead of an intervening shape to make a discontiguous group.
+    if (members.length > 0 && members.every((index, offset) => index === members[0]! + offset)) {
+      membersByGroup.set(groupIndex, members)
+      for (const index of members) membership.set(index, groupIndex)
+    }
   }
 
   const emittedGroups = new Set<number>()

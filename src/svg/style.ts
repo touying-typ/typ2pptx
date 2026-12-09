@@ -310,7 +310,8 @@ function isSupportedGradient(
   if (gradient.kind === 'radialGradient') {
     return gradient.units === 'objectBoundingBox' &&
       !gradient.hasTransform &&
-      !['fx', 'fy', 'fr'].some((name) => gradient.attribute(name))
+      !['fx', 'fy', 'fr'].some((name) => gradient.attribute(name)) &&
+      ['cx', 'cy', 'r'].every((name) => isDefaultRadialCoordinate(gradient.attribute(name)))
   }
   if (gradient.units === 'objectBoundingBox') return !gradient.hasTransform
   if (gradient.units !== 'userSpaceOnUse' || !isPositiveAxisScale(gradient.transform)) {
@@ -322,6 +323,15 @@ function isSupportedGradient(
     coordinate(gradient.attribute('x2'), 1),
     coordinate(gradient.attribute('y2'), 0)
   ].every((value) => value >= 0 && value <= 1)
+}
+
+// The fixed DrawingML path fill represents only the centered default radius.
+function isDefaultRadialCoordinate(value: string | null): boolean {
+  if (value === null) return true
+  const source = value.trim()
+  if (!/^[+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?%?$/iu.test(source)) return false
+  const number = Number.parseFloat(source)
+  return (source.endsWith('%') ? number / 100 : number) === 0.5
 }
 
 function resolveGradient(
