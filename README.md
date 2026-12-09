@@ -7,6 +7,78 @@
 
 Convert [Typst](https://typst.app/) presentations (using the [Touying](https://github.com/touying-typ/touying) framework) to editable PowerPoint (.pptx) files.
 
+## Portable TypeScript core (experimental)
+
+This repository also contains `@typ2pptx/core`, a TypeScript conversion and OOXML writer that runs in a
+browser Worker, Electron renderer, or Node host. It has no Python runtime dependency. A host compiler
+supplies a bounded presentation model derived from the real Typst frame; the portable core owns
+PowerPoint packaging and conversion of supported SVG artwork to native DrawingML.
+Paragraph justification is compiler-owned metadata; the writer does not infer it from whichever
+physical line frames happen to remain after layout.
+
+The portable pipeline currently preserves:
+
+- editable styled and CJK text, multi-run lines, and native super/subscript baseline offsets;
+- compiler-owned paragraph identity, retained line bounds, and exact left/center/right alignment;
+- compiler-owned native paragraph reflow, justification, and consistent exact line spacing without
+  splitting ordinary prose into word-sized objects;
+- compiler-owned fixed physical lines in one wrap-disabled text box, with native soft breaks and
+  exact baseline spacing when paragraph identity, line order, bounds, and alignment all agree;
+- compiler-tagged raw blocks as one copyable text object with token styling and blank lines, plus
+  compiler-tagged simple equations with native baseline offsets;
+- compiler-provided RTL direction on isolated text objects without geometry-merging bidi runs; mixed-direction shared line boxes are isolated using the original run positions;
+- namespace-aware normalization that keeps one DrawingML paragraph-properties node for styled runs
+  and soft line breaks, and emits each Office SVG namespace declaration exactly once instead of
+  relying on PowerPoint's repair tolerance;
+- simple inline math as Cambria Math text and compiler-identified complex formulas as grouped curves;
+- rectangles, original PNG/JPEG/GIF images, external links, slide links, and speaker notes;
+- SVG paths, lines, polygons, ellipses, solid fills, full-span axial linear fills, default centered radial fills, opacity, strokes, and dash patterns;
+- non-default gradient geometry, unresolved stylesheets and length units, non-identity or nested SVG viewports, and composited opacity are retained as residual SVG;
+- SVG filters (including shadows) and line markers are kept in residual SVG/PNG layers because native effects and arrowheads cannot guarantee equivalent clipping, geometry or paint;
+- compiler-provided paint order across editable objects and fallback SVG segments, plus the original
+  SVG order inside every segment; blend-dependent SVG paint retains its complete original SVG backdrop;
+- an SVG source plus a PNG compatibility image for each residual layer.
+
+Tylina uses Rust/WASM `resvg` for deterministic residual PNGs in Web Workers. The standalone core also
+supports browser canvas and the optional Rust-backed `@napi-rs/canvas` package in Node. This prevents
+older Office clients from drawing converted shapes twice when they select the PNG compatibility image.
+
+```ts
+import {
+  createEditablePptx,
+  createResvgWasmRasterizer,
+  type PresentationExportModel
+} from '@typ2pptx/core'
+
+const model: PresentationExportModel = await compileWithYourTypstHost()
+const artifact = await createEditablePptx({
+  title: 'Results',
+  model,
+  residualSvgRasterizer: createResvgWasmRasterizer(resvgWasmUrl)
+})
+```
+
+The existing Python CLI remains supported and is the behavioral reference. The portable
+path does not call it and has no Python runtime dependency. Its model must mark every text run as a
+compiler-owned line/native paragraph box or as explicitly isolated. The portable writer never
+geometry-merges text. Proven consecutive fixed lines may share one text box without becoming
+reflowable; unequal indentation, bounds, spacing, or alignment keeps them as independent line or
+isolated objects. Unsupported paint and transforms stay in ordered SVG/PNG layers.
+A fallback SVG that samples its backdrop (such as `mix-blend-mode`) stays intact rather than being
+split into editable geometry and independent images. When the compiler has already separated its
+backdrop into earlier paint layers or a page background, editable export reports that limitation
+instead of silently changing the compositing; use Visual output to preserve the complete page.
+
+Focused Arial/CJK paragraph, alignment, table, explicit-spacing, fixed-line, raw, simple-equation,
+hanging-indent, and isolated RTL fixtures open and render in real PowerPoint. A 31-page Touying
+fixture also opens without repair and exports through PowerPoint. The portable core is not yet
+declared fully equivalent: broad PowerPoint/LibreOffice visual-diff fixtures, native-paragraph editing
+across fonts, complex bidi, and broader arrows/effects remain parity gates. Unsupported blur, marker,
+filter, clip, or paint semantics remain ordered SVG/PNG residual layers. Editable output
+intentionally permits native PowerPoint line reflow; use Visual output when pixel fidelity is the
+primary requirement. Unsupported content stays visible rather than being silently discarded or
+falsely reported as editable.
+
 ## Features
 
 - **Editable text**: All text is extracted as editable, selectable, copyable PowerPoint text (not rasterized images)
@@ -235,6 +307,14 @@ typ2pptx    -->  PowerPoint (.pptx)
 
 ## Development
 
+### Portable core
+
+```bash
+pnpm install --frozen-lockfile
+pnpm typecheck
+pnpm test
+```
+
 ### Install in editable/development mode
 
 ```bash
@@ -301,6 +381,11 @@ pytest tests/test_code_blocks.py -v
 
 ```
 typ2pptx/
+  src/                    # Portable TypeScript/Worker/Node conversion core
+    presentation.ts       # Presentation model -> PPTX writer
+    svg/                  # SVG path, style, layering, and raster adapters
+    ooxml/                # Namespace-aware PPTX archive patches
+  tests-js/               # Portable core regression tests
   core/
     converter.py          # Main SVG -> PPTX conversion logic
     typst_svg_parser.py   # typst.ts SVG parsing and text extraction
