@@ -34,7 +34,7 @@ The portable pipeline currently preserves:
 - rectangles, original PNG/JPEG/GIF images, external links, slide links, and speaker notes;
 - SVG paths, lines, polygons, ellipses, solid fills, full-span axial linear fills, default centered radial fills, opacity, strokes, and dash patterns;
 - non-default gradient geometry, unresolved stylesheets and length units, non-identity or nested SVG viewports, and composited opacity are retained as residual SVG;
-- directly representable SVG drop shadows and endpoint-anchored, auto-oriented `context-stroke` triangle markers;
+- SVG filters (including shadows) and line markers are kept in residual SVG/PNG layers because native effects and arrowheads cannot guarantee equivalent clipping, geometry or paint;
 - compiler-provided paint order across editable objects and fallback SVG segments, plus the original
   SVG order inside every segment;
 - an SVG source plus a PNG compatibility image for each residual layer.

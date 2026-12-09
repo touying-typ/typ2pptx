@@ -1,6 +1,5 @@
 import type { Element as XmlElement } from '@xmldom/xmldom'
 
-import { drawingMlLineEnds, hasLineMarkers } from './markers'
 import {
   applyMatrix,
   IDENTITY_MATRIX,
@@ -86,7 +85,8 @@ export function supportsDrawingMlStyle(
     'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'stroke-dashoffset',
     'display', 'visibility', 'fill-rule', 'clip-rule', 'stroke-miterlimit',
     'vector-effect', 'paint-order', 'mix-blend-mode', 'isolation', 'clip-path', 'mask',
-    'filter', 'x', 'y', 'width', 'height', 'rx', 'ry', 'r', 'cx', 'cy'
+    'filter', 'marker', 'marker-start', 'marker-mid', 'marker-end',
+    'x', 'y', 'width', 'height', 'rx', 'ry', 'r', 'cx', 'cy'
   ])
   if ([...inline.keys()].some((name) => !supportedInline.has(name))) return false
   if (!supportedUserLength(value('stroke-width')) ||
@@ -97,6 +97,11 @@ export function supportsDrawingMlStyle(
   if (!supportedKeyword(value('clip-rule'), ['nonzero'])) return false
   const dashArray = parseDashArray(style.dashArray)
   if (dashArray === null) return false
+  if (style.stroke !== 'none' && style.strokeWidth > 0 &&
+    !dashArray.every((part) => {
+      const normalized = Math.round(part / style.strokeWidth * 100_000)
+      return Number.isSafeInteger(normalized) && normalized > 0 && normalized <= 2_147_483_647
+    })) return false
   // pathLength calibrates SVG distances, including dashes, while native
   // DrawingML dash lengths are relative only to the stroke width.
   if (element.hasAttribute('pathLength') && dashArray.length > 0 &&
@@ -105,10 +110,10 @@ export function supportsDrawingMlStyle(
   if (!['butt', 'round', 'square'].includes(style.lineCap)) return false
   if (!['miter', 'round', 'bevel'].includes(style.lineJoin)) return false
   if (!supportedKeyword(value('stroke-miterlimit'), ['4'])) return false
-  if (
-    hasLineMarkers(element) &&
-    (localName(element) !== 'line' || drawingMlLineEnds(element, defs) === null)
-  ) return false
+  // Native line-end presets cannot preserve arbitrary marker geometry,
+  // paint/opacity, clipping or context paint. Keep the source SVG intact.
+  if (['marker', 'marker-start', 'marker-mid', 'marker-end'].some((name) =>
+    !supportedKeyword(value(name), ['none']))) return false
   if (!supportedKeyword(value('vector-effect'), ['none'])) return false
   if (!supportedKeyword(value('paint-order'), ['normal'])) return false
   if (!supportedKeyword(value('mix-blend-mode'), ['normal'])) return false
@@ -139,7 +144,6 @@ export function drawingMlFill(
 }
 
 export function drawingMlStroke(
-  element: XmlElement,
   style: SvgStyleContext,
   defs: ReadonlyMap<string, XmlElement>,
   emuPerUnit: number
@@ -164,8 +168,7 @@ export function drawingMlStroke(
       ? '<a:bevel/>'
       : '<a:miter lim="800000"/>'
   const dash = drawingMlDash(style.dashArray, style.strokeWidth)
-  const lineEnds = drawingMlLineEnds(element, defs) ??
-    '<a:headEnd type="none"/><a:tailEnd type="none"/>'
+  const lineEnds = '<a:headEnd type="none"/><a:tailEnd type="none"/>'
   return `<a:ln w="${Math.max(1, Math.round(style.strokeWidth * emuPerUnit))}" cap="${cap}">` +
     `${fill}${dash}${join}${lineEnds}</a:ln>`
 }
@@ -173,7 +176,7 @@ export function drawingMlStroke(
 function drawingMlDash(value: string, strokeWidth: number): string {
   const dash = parseDashArray(value)
   if (!dash || dash.length === 0) return ''
-  const normalized = dash.map((part) => part / Math.max(strokeWidth, 0.001))
+  const normalized = dash.map((part) => part / strokeWidth)
   if (approximatelyDash(normalized, [4, 4])) return '<a:prstDash val="dash"/>'
   if (approximatelyDash(normalized, [2, 2])) return '<a:prstDash val="sysDot"/>'
   if (approximatelyDash(normalized, [8, 4])) return '<a:prstDash val="lgDash"/>'
@@ -183,11 +186,8 @@ function drawingMlDash(value: string, strokeWidth: number): string {
   const even = dash.length % 2 === 0 ? dash : [...dash, ...dash]
   const entries: string[] = []
   for (let index = 0; index < even.length; index += 2) {
-    const length = Math.max(1, Math.round(even[index]! / Math.max(strokeWidth, 0.001) * 100_000))
-    const space = Math.max(
-      1,
-      Math.round(even[index + 1]! / Math.max(strokeWidth, 0.001) * 100_000)
-    )
+    const length = Math.round(even[index]! / strokeWidth * 100_000)
+    const space = Math.round(even[index + 1]! / strokeWidth * 100_000)
     entries.push(`<a:ds d="${length}" sp="${space}"/>`)
   }
   return `<a:custDash>${entries.join('')}</a:custDash>`
@@ -205,7 +205,7 @@ function parseDashArray(value: string): number[] | null {
 
 function approximatelyDash(actual: readonly number[], expected: readonly number[]): boolean {
   return actual.length === expected.length && actual.every((value, index) =>
-    Math.abs(value - expected[index]!) <= 0.01)
+    Math.round(value * 100_000) === expected[index]! * 100_000)
 }
 
 export function parseColor(value: string): { rgb: string; alpha: number } | null {

@@ -94,50 +94,85 @@ describe('portable SVG to DrawingML conversion', () => {
     expect(result.residualSvg).toContain('filter="url(#shadow)"')
   })
 
-  test('converts a proven drop shadow and keeps plain blur in the residual layer', () => {
-    const result = convertSvgToDrawingMl(`
-      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 60">
-        <defs>
-          <filter id="shadow"><feDropShadow dx="3" dy="4" stdDeviation="2"
-            flood-color="#334455" flood-opacity="0.6"/></filter>
-          <filter id="glow"><feGaussianBlur stdDeviation="3"/></filter>
-        </defs>
-        <rect x="4" y="5" width="20" height="10" fill="#abcdef"
-          filter="url(#shadow)"/>
-        <circle cx="60" cy="20" r="8" fill="#fedcba" filter="url(#glow)"/>
-      </svg>
-    `)
-
-    expect(result.nativeShapeCount).toBe(1)
-    expect(result.unsupportedElementCount).toBe(1)
-    expect(result.drawingMl).toContain('<a:outerShdw')
-    expect(result.drawingMl).not.toContain('<a:glow')
-    expect(result.drawingMl).toContain('334455')
-    expect(result.drawingMl).toContain('<a:alpha val="60000"/>')
+  test('retains filtered artwork instead of replacing clipped shadows or blur', async () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 72">
+      <defs>
+        <filter id="shadow"><feDropShadow dx="30" dy="0" stdDeviation="0"
+          flood-color="#334455"/></filter>
+        <filter id="glow"><feGaussianBlur stdDeviation="3"/></filter>
+      </defs>
+      <rect x="6" y="6" width="12" height="12" fill="#abcdef" filter="url(#shadow)"/>
+      <circle cx="60" cy="20" r="8" fill="#fedcba" filter="url(#glow)"/>
+    </svg>`
+    const result = convertSvgToDrawingMl(svg)
+    expect(result.nativeShapeCount).toBe(0)
+    expect(result.unsupportedElementCount).toBe(2)
+    expect(result.drawingMl).not.toContain('<a:outerShdw')
+    expect(result.residualSvg).toContain('filter="url(#shadow)"')
     expect(result.residualSvg).toContain('filter="url(#glow)"')
-    expect(result.residualHasVisualContent).toBe(true)
+    const wasm = readFileSync(createRequire(import.meta.url).resolve('@resvg/resvg-wasm/index_bg.wasm'))
+    const rasterize = createResvgWasmRasterizer(wasm)
+    const render = (source: string) => rasterize({ svg: source, width: 96, height: 72 })
+    expect(await render(result.residualSvg)).toBe(await render(svg))
+    // The default filter region discards the displaced shadow; an explicitly
+    // enlarged region renders different artwork.
+    expect(await render(result.residualSvg)).not.toBe(await render(svg.replace(
+      '<filter id="shadow">', '<filter id="shadow" x="-10%" width="400%">'
+    )))
   })
 
-  test('converts classified SVG line markers into native PowerPoint arrow ends', () => {
+  test('retains SVG line markers with their geometry and marker-child opacity', async () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 60">
+      <defs>
+        <marker id="arrow" markerWidth="3" markerHeight="3" viewBox="0 0 10 10"
+          refX="10" refY="5" orient="auto">
+          <path d="M 0 0 L 10 5 L 0 10 Z" fill="context-stroke"/>
+        </marker>
+        <marker id="faded" markerWidth="3" markerHeight="3" viewBox="0 0 10 10"
+          refX="10" refY="5" orient="auto">
+          <path d="M 0 0 L 10 5 L 0 10 Z" fill="context-stroke" opacity="0.25"/>
+        </marker>
+        <marker id="hidden" markerWidth="3" markerHeight="3" viewBox="0 0 10 10"
+          refX="10" refY="5" orient="auto" opacity="0">
+          <path d="M 0 0 L 10 5 L 0 10 Z" fill="context-stroke"/>
+        </marker>
+      </defs>
+      <line x1="90" y1="10" x2="10" y2="20" stroke="#123456"
+        stroke-width="2" marker-end="url(#arrow)"/>
+      <line x1="90" y1="30" x2="10" y2="30" stroke="#123456"
+        stroke-width="2" marker-end="url(#faded)"/>
+      <line x1="90" y1="40" x2="10" y2="40" stroke="#123456"
+        stroke-width="2" marker-end="url(#hidden)"/>
+    </svg>`
+    const result = convertSvgToDrawingMl(svg)
+    expect(result.nativeShapeCount).toBe(0)
+    expect(result.unsupportedElementCount).toBe(3)
+    expect(result.drawingMl).not.toContain('<a:tailEnd type="triangle"')
+    expect(result.residualSvg).toContain('opacity="0.25"')
+    expect(result.residualSvg).toContain('opacity="0"')
+    const wasm = readFileSync(createRequire(import.meta.url).resolve('@resvg/resvg-wasm/index_bg.wasm'))
+    const rasterize = createResvgWasmRasterizer(wasm)
+    const render = (source: string) => rasterize({ svg: source, width: 100, height: 60 })
+    expect(await render(result.residualSvg)).toBe(await render(svg))
+    expect(await render(result.residualSvg)).not.toBe(await render(svg.replace(
+      'opacity="0.25"', 'opacity="1"'
+    )))
+  })
+
+  test('inherits marker references conservatively while ordinary lines remain editable', () => {
     const result = convertSvgToDrawingMl(`
-      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 60">
-        <defs>
-          <marker id="arrow" markerWidth="3" markerHeight="3" viewBox="0 0 10 10"
-            refX="10" refY="5" orient="auto">
-            <path d="M 0 0 L 10 5 L 0 10 Z" fill="context-stroke"/>
-          </marker>
-        </defs>
-        <line x1="90" y1="10" x2="10" y2="40" stroke="#123456"
-          stroke-width="2" marker-end="url(#arrow)"/>
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <defs><marker id="arrow"><path d="M0 0 L3 1 L0 2 Z"/></marker></defs>
+        <g marker-end="url(#arrow)"><line x2="10" y2="20" stroke="red"/></g>
+        <line x2="10" y2="20" stroke="green" marker="url(#arrow)"/>
+        <line x2="10" y2="20" stroke="blue" marker-end="none"/>
       </svg>
     `)
-
     expect(result.nativeShapeCount).toBe(1)
-    expect(result.unsupportedElementCount).toBe(0)
-    expect(result.drawingMl).toContain('<a:prstGeom prst="line"')
-    expect(result.drawingMl).toContain('<a:tailEnd type="triangle"')
-    expect(result.drawingMl).toContain('flipH="1"')
-    expect(result.residualHasVisualContent).toBe(false)
+    expect(result.unsupportedElementCount).toBe(2)
+    expect(result.drawingMl).toContain('<a:srgbClr val="0000FF">')
+    expect(result.residualSvg).toContain('marker-end="url(#arrow)"')
+    expect(result.residualSvg).toContain('marker="url(#arrow)"')
   })
 
   test('keeps an unanchored SVG marker in the residual layer', () => {
@@ -626,9 +661,9 @@ describe('portable SVG to DrawingML conversion', () => {
         <rect width="20" height="10" filter="url(#shadow)" transform="translate(30 0)"/>
       </svg>
     `)
-    expect(result.nativeShapeCount).toBe(1)
-    expect(result.unsupportedElementCount).toBe(4)
-    expect(result.drawingMl.match(/<a:outerShdw/gu)).toHaveLength(1)
+    expect(result.nativeShapeCount).toBe(0)
+    expect(result.unsupportedElementCount).toBe(5)
+    expect(result.drawingMl).not.toContain('<a:outerShdw')
     expect(result.residualSvg).toContain('transform="scale(10)"')
     expect(result.residualSvg).toContain('transform="rotate(30)"')
     expect(result.residualSvg).toContain('filter="url(#anisotropic)"')
@@ -673,7 +708,7 @@ describe('portable SVG to DrawingML conversion', () => {
     expect(result.drawingMl).toMatch(/<a:ln w="[^"]+"[^>]*><a:solidFill><a:srgbClr val="123456"><a:alpha val="25098"\/>/u)
   })
 
-  test('resolves inline drop-shadow paint including zero opacity and flood alpha', () => {
+  test('preserves inline shadow paint, zero alpha and filter region without substitution', () => {
     const result = convertSvgToDrawingMl(`
       <svg xmlns="http://www.w3.org/2000/svg">
         <defs>
@@ -694,12 +729,13 @@ describe('portable SVG to DrawingML conversion', () => {
         <rect x="60" width="10" height="10" filter="url(#unhandled)"/>
       </svg>
     `, { emuPerUnit: 100 })
-    expect(result.nativeShapeCount).toBe(3)
-    expect(result.unsupportedElementCount).toBe(1)
-    expect(result.drawingMl.match(/<a:outerShdw/gu)).toHaveLength(2)
-    expect(result.drawingMl).toContain('<a:srgbClr val="FF0000"><a:alpha val="25098"/>')
-    expect(result.drawingMl).toContain('<a:outerShdw blurRad="400" dist="283" dir="2700000"')
-    expect(result.drawingMl).toContain('<a:srgbClr val="000000"><a:alpha val="100000"/>')
+    expect(result.nativeShapeCount).toBe(0)
+    expect(result.unsupportedElementCount).toBe(4)
+    expect(result.drawingMl).not.toContain('<a:outerShdw')
+    expect(result.residualSvg).toContain('style="flood-color:red;flood-opacity:0"')
+    expect(result.residualSvg).toContain('style="flood-color:#ff000080;flood-opacity:50%"')
+    expect(result.residualSvg).toContain('filter="url(#none)"')
+    expect(result.residualSvg).toContain('filter="url(#default)"')
     expect(result.residualSvg).toContain('filter="url(#unhandled)"')
   })
 
@@ -719,6 +755,35 @@ describe('portable SVG to DrawingML conversion', () => {
     expect(result.unsupportedElementCount).toBe(2)
     expect(result.residualSvg.match(/pathLength="10"/gu)).toHaveLength(2)
     expect(result.drawingMl.match(/<a:custDash>/gu)).toHaveLength(1)
+  })
+
+  test('uses actual positive stroke width for dash ratios after uniform scaling', () => {
+    const result = convertSvgToDrawingMl(`
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <g transform="scale(100)" stroke="red" fill="none" stroke-width="0.0005">
+          <path d="M0 0 L0.1 0" stroke-dasharray="0.002 0.002"/>
+          <path d="M0 0.1 L0.1 0.1" stroke-dasharray="0.002 0.001"/>
+        </g>
+      </svg>
+    `, { emuPerUnit: 10_000 })
+    expect(result.nativeShapeCount).toBe(2)
+    expect(result.drawingMl).toContain('<a:ln w="500"')
+    expect(result.drawingMl).toContain('<a:prstDash val="dash"/>')
+    expect(result.drawingMl).toContain('<a:ds d="400000" sp="200000"/>')
+  })
+
+  test('keeps ordinary compiler-produced Typst shapes and dashed lines native', () => {
+    // Generated with Typst 0.15.0: typst compile fixtures/typst-shapes.typ fixtures/typst-shapes.svg
+    const svg = readFileSync(new URL('./fixtures/typst-shapes.svg', import.meta.url), 'utf8')
+    const result = convertSvgToDrawingMl(svg, { viewport: { width: 120, height: 80 } })
+    expect(result.nativeShapeCount).toBe(4)
+    expect(result.unsupportedElementCount).toBe(0)
+    expect(result.residualHasVisualContent).toBe(false)
+    expect(result.drawingMl).toContain('<a:srgbClr val="FF4136">')
+    expect(result.drawingMl).toContain('<a:srgbClr val="0074D9">')
+    expect(result.drawingMl).toContain('<a:ds d="300000" sp="300000"/>')
+    expect(result.drawingMl).toContain('<a:srgbClr val="2ECC40">')
+    expect(result.drawingMl).toContain('<a:cubicBezTo>')
   })
 
   test('rejects XML with parser errors or external use references', () => {

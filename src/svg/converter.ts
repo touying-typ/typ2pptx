@@ -12,15 +12,12 @@ import {
   parseTransformList,
   type AffineMatrix
 } from './matrix'
-import { drawingMlEffect } from './effects'
-import { hasLineMarkers } from './markers'
 import { pathToDrawingMlGeometry, SvgPathSyntaxError, toEmu } from './path'
 import {
   DEFAULT_SVG_STYLE,
   drawingMlFill,
   drawingMlStroke,
   presentationValue,
-  parseColor,
   resolveStyle,
   supportsDrawingMlStyle,
   supportsGradientGeometry,
@@ -40,7 +37,7 @@ const RESIDUAL_LAYER_ATTRIBUTE = 'data-typ2pptx-residual-layer'
 const GROUP_HIT_AREA_ALPHA = 100
 const NON_VISUAL_TAGS = new Set([
   'defs', 'title', 'desc', 'metadata', 'style', 'linearGradient', 'radialGradient',
-  'stop', 'clipPath', 'mask', 'filter', 'symbol'
+  'stop', 'clipPath', 'mask', 'filter', 'marker', 'symbol'
 ])
 
 export interface SvgDrawingMlOptions {
@@ -104,7 +101,6 @@ interface ShapeGeometry {
   height: number
   xml: string
   name: string
-  transformAttributes?: string
 }
 
 interface ConvertedShape {
@@ -220,9 +216,7 @@ function processElement(
   }
   const matrix = multiplyMatrices(parent.matrix, ownMatrix)
   const context = { matrix, style, fromUse: parent.fromUse }
-  const effect = drawingMlEffect(element, state.defs, state.emuPerUnit)
-  if (hasClipOrMask(element) || effect === null ||
-    (effect !== '' && (!isTranslation(matrix) || !opaqueSourcePaint(style)))) {
+  if (hasUnsupportedEffect(element)) {
     return retainResidual(
       element,
       countVisualLeaves(element),
@@ -303,7 +297,7 @@ function processElement(
   }
   appendNativeShape(state, {
     geometry,
-    xml: wrapShape(element, geometry, context.style, effect, strokeScale, state),
+    xml: wrapShape(geometry, context.style, strokeScale, state),
     fromUse: context.fromUse
   })
   return true
@@ -512,9 +506,6 @@ function shapeGeometry(
       : null
   }
   if (tag === 'line') {
-    if (hasLineMarkers(element)) {
-      return presentationLineGeometry(element, context.matrix, state.emuPerUnit)
-    }
     return customPath(
       `M ${finiteAttribute(element, 'x1', 0)} ${finiteAttribute(element, 'y1', 0)} ` +
         `L ${finiteAttribute(element, 'x2', 0)} ${finiteAttribute(element, 'y2', 0)}`,
@@ -536,35 +527,6 @@ function shapeGeometry(
     return customPath(path, context.matrix, state.emuPerUnit, `SVG ${tag}`)
   }
   return null
-}
-
-function presentationLineGeometry(
-  element: XmlElement,
-  matrix: AffineMatrix,
-  emuPerUnit: number
-): ShapeGeometry {
-  const first = applyMatrix(
-    matrix,
-    finiteAttribute(element, 'x1', 0),
-    finiteAttribute(element, 'y1', 0)
-  )
-  const second = applyMatrix(
-    matrix,
-    finiteAttribute(element, 'x2', 0),
-    finiteAttribute(element, 'y2', 0)
-  )
-  const minimum = 1 / emuPerUnit
-  const flipH = first[0] > second[0]
-  const flipV = first[1] > second[1]
-  return {
-    x: Math.min(first[0], second[0]),
-    y: Math.min(first[1], second[1]),
-    width: Math.max(Math.abs(second[0] - first[0]), minimum),
-    height: Math.max(Math.abs(second[1] - first[1]), minimum),
-    xml: '<a:prstGeom prst="line"><a:avLst/></a:prstGeom>',
-    name: 'SVG arrow line',
-    transformAttributes: `${flipH ? ' flipH="1"' : ''}${flipV ? ' flipV="1"' : ''}`
-  }
 }
 
 function rectangleGeometry(
@@ -678,26 +640,24 @@ function customPath(
 }
 
 function wrapShape(
-  element: XmlElement,
   geometry: ShapeGeometry,
   style: SvgStyleContext,
-  effect: string,
   strokeScale: number,
   state: ConversionState
 ): string {
   const id = state.nextShapeId++
   const fill = drawingMlFill(style, state.defs)
-  const stroke = drawingMlStroke(element, style, state.defs, state.emuPerUnit * strokeScale)
+  const stroke = drawingMlStroke(style, state.defs, state.emuPerUnit * strokeScale)
   return '<p:sp><p:nvSpPr>' +
     `<p:cNvPr id="${id}" name="${escapeXml(`${geometry.name} ${id}`)}"/>` +
-    `<p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm${geometry.transformAttributes ?? ''}>` +
+    `<p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm>` +
     `<a:off x="${toEmu(geometry.x, state.emuPerUnit)}" y="${toEmu(
       geometry.y,
       state.emuPerUnit
     )}"/><a:ext cx="${toEmu(geometry.width, state.emuPerUnit)}" cy="${toEmu(
       geometry.height,
       state.emuPerUnit
-    )}"/></a:xfrm>${geometry.xml}${fill}${stroke}${effect}</p:spPr></p:sp>`
+    )}"/></a:xfrm>${geometry.xml}${fill}${stroke}</p:spPr></p:sp>`
 }
 
 function groupedDrawingMl(
@@ -887,8 +847,10 @@ function uniformStrokeScale(matrix: AffineMatrix, style: SvgStyleContext): numbe
   return xScale
 }
 
-function hasClipOrMask(element: XmlElement): boolean {
-  return ['clip-path', 'mask'].some((name) => {
+function hasUnsupportedEffect(element: XmlElement): boolean {
+  // Even the default SVG filter region clips effects and may clip the source.
+  // Preserve filters instead of substituting unbounded PowerPoint effects.
+  return ['clip-path', 'mask', 'filter'].some((name) => {
     const value = presentationValue(element, name)
     return value !== null && value.trim().toLocaleLowerCase() !== 'none'
   })
@@ -967,18 +929,6 @@ function identityRootViewport(
       Math.abs(Number.parseFloat(value) - dimension) <= 1e-8)
   }
   return matches('width', width) && matches('height', height)
-}
-
-function opaqueSourcePaint(style: SvgStyleContext): boolean {
-  return style.opacity === 1 && style.fillOpacity === 1 && style.strokeOpacity === 1 &&
-    [style.fill, style.stroke].every((paint) => paint === 'none' || parseColor(paint)?.alpha === 1)
-}
-
-function isTranslation(matrix: AffineMatrix): boolean {
-  return Math.abs(matrix[0] - 1) < 1e-10 &&
-    Math.abs(matrix[1]) < 1e-10 &&
-    Math.abs(matrix[2]) < 1e-10 &&
-    Math.abs(matrix[3] - 1) < 1e-10
 }
 
 function parseNumberList(value: string | null): number[] {
