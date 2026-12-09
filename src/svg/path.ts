@@ -204,18 +204,29 @@ export function pathToDrawingMlGeometry(
     command: item.command,
     values: transformCommand(item, matrix)
   }))
-  const points = transformed.flatMap(commandPoints)
-  if (points.length === 0) throw new SvgPathSyntaxError('SVG path has no finite geometry')
-  const xs = points.map(([x]) => x)
-  const ys = points.map(([, y]) => y)
-  const x = Math.min(...xs)
-  const y = Math.min(...ys)
-  const width = Math.max(Math.max(...xs) - x, 1 / (options.emuPerUnit ?? 12_700))
-  const height = Math.max(Math.max(...ys) - y, 1 / (options.emuPerUnit ?? 12_700))
+  // Walk command points directly, keeping the geometry's existing control-point
+  // bounds without passing a variable-size coordinate array as arguments.
+  let x = Infinity
+  let y = Infinity
+  let right = -Infinity
+  let bottom = -Infinity
+  for (const command of transformed) {
+    for (const [pointX, pointY] of commandPoints(command)) {
+      x = Math.min(x, pointX)
+      y = Math.min(y, pointY)
+      right = Math.max(right, pointX)
+      bottom = Math.max(bottom, pointY)
+    }
+  }
+  if (x === Infinity || y === Infinity) {
+    throw new SvgPathSyntaxError('SVG path has no finite geometry')
+  }
+  const emuPerUnit = positiveFinite(options.emuPerUnit ?? 12_700, 'EMU scale')
+  const width = Math.max(right - x, 1 / emuPerUnit)
+  const height = Math.max(bottom - y, 1 / emuPerUnit)
   if (![x, y, width, height].every(Number.isFinite)) {
     throw new Error('SVG path produced non-finite geometry')
   }
-  const emuPerUnit = positiveFinite(options.emuPerUnit ?? 12_700, 'EMU scale')
   const widthEmu = toEmu(width, emuPerUnit)
   const heightEmu = toEmu(height, emuPerUnit)
   const body = transformed.map((item) => drawingMlCommand(item, x, y, emuPerUnit)).join('')

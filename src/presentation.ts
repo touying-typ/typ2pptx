@@ -292,18 +292,18 @@ function addEditableText(
   }
   const textBox = lines.length === 1 ? lines[0]!.textBox : undefined
   const container = fixed ?? textBox
-  let left = container?.x ?? Math.min(...visible.map((element) => element.x))
+  let left = container?.x ?? visible.reduce((minimum, element) => Math.min(minimum, element.x), Infinity)
   const firstLine = lines[0]!.metrics
   const top = firstLine.baseline - firstLine.fontSize * POWERPOINT_BASELINE_FROM_TOP_EM
   let right = container
     ? container.x + container.width
-    : Math.max(...visible.map((element) => element.x + element.width))
+    : visible.reduce((maximum, element) => Math.max(maximum, element.x + element.width), -Infinity)
   if (!container) {
     const metricHeadroom = Math.max(0.5, firstLine.fontSize * 0.12)
     if (visible[0]!.rtl) left = Math.max(0, left - metricHeadroom)
     else right = Math.min(pageWidth, right + metricHeadroom)
   }
-  const bottom = Math.max(...visible.map((element) => element.y + element.height))
+  const bottom = visible.reduce((maximum, element) => Math.max(maximum, element.y + element.height), -Infinity)
   const missingLineCount = lines.slice(1).reduce((count, line, index) => {
     const previous = lines[index]!.textBox
     return count + (previous && line.textBox
@@ -555,8 +555,8 @@ interface TextLineMetrics {
 }
 
 function textLineMetrics(elements: readonly PresentationTextElement[]): TextLineMetrics {
-  const fontSize = Math.max(...elements.map((element) =>
-    positiveNumber(element.fontSize, 'font size')))
+  const fontSize = elements.reduce((maximum, element) =>
+    Math.max(maximum, positiveNumber(element.fontSize, 'font size')), 0)
   const anchors = elements.filter((element) => element.fontSize >= fontSize * 0.9)
   const baseline = anchors.reduce((sum, element) => sum + elementBaseline(element), 0) /
     anchors.length

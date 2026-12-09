@@ -650,6 +650,77 @@ describe('portable SVG to DrawingML conversion', () => {
     expect(result.drawingMl).toContain('<a:srgbClr val="112233"><a:alpha val="53333"/>')
   })
 
+  test('emits valid solid fill and stroke XML for one-stop SVG gradients', () => {
+    const result = convertSvgToDrawingMl(`
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <linearGradient id="one">
+            <stop offset="50%" style="stop-color:#12345680;stop-opacity:50%"/>
+          </linearGradient>
+          <radialGradient id="radial">
+            <stop offset="80%" stop-color="#abcdef" stop-opacity="40%"/>
+          </radialGradient>
+        </defs>
+        <rect width="20" height="20" fill="url(#one)" fill-opacity="0.5"/>
+        <rect width="20" height="20" fill="url(#radial)"/>
+        <path d="M0 0 L10 10" fill="none" stroke="url(#one)"/>
+      </svg>
+    `)
+    expect(result.nativeShapeCount).toBe(3)
+    expect(result.drawingMl).not.toContain('<a:gsLst>')
+    expect(result.drawingMl).toContain('<a:solidFill><a:srgbClr val="123456"><a:alpha val="12549"/>')
+    expect(result.drawingMl).toContain('<a:solidFill><a:srgbClr val="ABCDEF"><a:alpha val="40000"/>')
+    expect(result.drawingMl).toMatch(/<a:ln w="[^"]+"[^>]*><a:solidFill><a:srgbClr val="123456"><a:alpha val="25098"\/>/u)
+  })
+
+  test('resolves inline drop-shadow paint including zero opacity and flood alpha', () => {
+    const result = convertSvgToDrawingMl(`
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <filter id="none">
+            <feDropShadow dx="3" dy="4" stdDeviation="2"
+              flood-opacity="0.6" style="flood-color:red;flood-opacity:0"/>
+          </filter>
+          <filter id="colored">
+            <feDropShadow dx="3" dy="4" stdDeviation="2" flood-color="blue"
+              style="flood-color:#ff000080;flood-opacity:50%"/>
+          </filter>
+          <filter id="default"><feDropShadow/></filter>
+          <filter id="unhandled"><feDropShadow style="flood-color:red;display:none"/></filter>
+        </defs>
+        <rect width="10" height="10" filter="url(#none)"/>
+        <rect x="20" width="10" height="10" filter="url(#colored)"/>
+        <rect x="40" width="10" height="10" filter="url(#default)"/>
+        <rect x="60" width="10" height="10" filter="url(#unhandled)"/>
+      </svg>
+    `, { emuPerUnit: 100 })
+    expect(result.nativeShapeCount).toBe(3)
+    expect(result.unsupportedElementCount).toBe(1)
+    expect(result.drawingMl.match(/<a:outerShdw/gu)).toHaveLength(2)
+    expect(result.drawingMl).toContain('<a:srgbClr val="FF0000"><a:alpha val="25098"/>')
+    expect(result.drawingMl).toContain('<a:outerShdw blurRad="400" dist="283" dir="2700000"')
+    expect(result.drawingMl).toContain('<a:srgbClr val="000000"><a:alpha val="100000"/>')
+    expect(result.residualSvg).toContain('filter="url(#unhandled)"')
+  })
+
+  test('retains pathLength-calibrated dashes while converting unaffected geometry', () => {
+    const result = convertSvgToDrawingMl(`
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <path d="M0 0 L100 0" pathLength="10" fill="none" stroke="red"
+          stroke-width="1" stroke-dasharray="1 1"/>
+        <g stroke="blue" stroke-dasharray="2 2">
+          <path d="M0 10 L100 10" pathLength="10" fill="none"/>
+        </g>
+        <path d="M0 20 L100 20" pathLength="10" fill="none" stroke="black"/>
+        <path d="M0 30 L100 30" fill="none" stroke="green" stroke-dasharray="1 1"/>
+      </svg>
+    `)
+    expect(result.nativeShapeCount).toBe(2)
+    expect(result.unsupportedElementCount).toBe(2)
+    expect(result.residualSvg.match(/pathLength="10"/gu)).toHaveLength(2)
+    expect(result.drawingMl.match(/<a:custDash>/gu)).toHaveLength(1)
+  })
+
   test('rejects XML with parser errors or external use references', () => {
     expect(() => convertSvgToDrawingMl('<svg><path></svg>')).toThrow('invalid SVG')
     expect(() => convertSvgToDrawingMl(`

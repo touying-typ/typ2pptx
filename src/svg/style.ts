@@ -95,7 +95,12 @@ export function supportsDrawingMlStyle(
   if (!supportedKeyword(value('visibility'), ['visible'])) return false
   if (!supportedKeyword(value('fill-rule'), ['nonzero'])) return false
   if (!supportedKeyword(value('clip-rule'), ['nonzero'])) return false
-  if (parseDashArray(style.dashArray) === null) return false
+  const dashArray = parseDashArray(style.dashArray)
+  if (dashArray === null) return false
+  // pathLength calibrates SVG distances, including dashes, while native
+  // DrawingML dash lengths are relative only to the stroke width.
+  if (element.hasAttribute('pathLength') && dashArray.length > 0 &&
+    style.stroke !== 'none' && style.strokeWidth > 0) return false
   if (Math.abs(style.dashOffset) >= 1e-10) return false
   if (!['butt', 'round', 'square'].includes(style.lineCap)) return false
   if (!['miter', 'round', 'bevel'].includes(style.lineJoin)) return false
@@ -263,20 +268,24 @@ function drawingMlGradient(
 ): string {
   const gradient = resolveGradient(element, defs)
   if (!gradient || gradient.stops.length === 0) return '<a:noFill/>'
+  const stopPaint = (stop: XmlElement) => {
+    const color = parseColor(presentationValue(stop, 'stop-color') ?? '#000000')
+      ?? { rgb: '000000', alpha: 1 }
+    const stopOpacity = finiteUnit(presentationValue(stop, 'stop-opacity'), 1)
+    return `<a:srgbClr val="${color.rgb}">${alphaXml(
+      color.alpha * opacity * stopOpacity
+    )}</a:srgbClr>`
+  }
+  // One SVG stop is a uniform paint; DrawingML requires two or more
+  // gradient stops. Emit the equivalent solid XML rather than invalid markup.
+  if (gradient.stops.length === 1) {
+    return `<a:solidFill>${stopPaint(gradient.stops[0]!)}</a:solidFill>`
+  }
   let previousOffset = 0
   const entries = gradient.stops.map((stop) => {
-    const inline = parseInlineStyle(stop.getAttribute('style'))
-    const color = parseColor(inline.get('stop-color') || stop.getAttribute('stop-color') || '#000000')
-      ?? { rgb: '000000', alpha: 1 }
-    const stopOpacity = finiteUnit(
-      inline.get('stop-opacity') || stop.getAttribute('stop-opacity') || null,
-      1
-    )
     const offset = Math.max(previousOffset, gradientOffset(stop.getAttribute('offset')))
     previousOffset = offset
-    return `<a:gs pos="${offset}"><a:srgbClr val="${color.rgb}">${alphaXml(
-      color.alpha * opacity * stopOpacity
-    )}</a:srgbClr></a:gs>`
+    return `<a:gs pos="${offset}">${stopPaint(stop)}</a:gs>`
   }).join('')
   if (gradient.kind === 'radialGradient') {
     return `<a:gradFill rotWithShape="1"><a:gsLst>${entries}</a:gsLst>` +
@@ -300,7 +309,7 @@ export function presentationValue(element: XmlElement, name: string): string | n
   return parseInlineStyle(element.getAttribute('style')).get(name) || element.getAttribute(name) || null
 }
 
-function parseInlineStyle(value: string | null): Map<string, string> {
+export function parseInlineStyle(value: string | null): Map<string, string> {
   const result = new Map<string, string>()
   for (const declaration of value?.split(';') ?? []) {
     const separator = declaration.indexOf(':')

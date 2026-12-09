@@ -1,6 +1,6 @@
 import type { Element as XmlElement } from '@xmldom/xmldom'
 
-import { parseColor, presentationValue } from './style'
+import { parseColor, parseInlineStyle, presentationValue } from './style'
 
 const DRAWING_ML_EFFECT_SHAPES = new Set([
   'path', 'rect', 'circle', 'ellipse', 'line', 'polygon', 'polyline'
@@ -33,17 +33,22 @@ export function drawingMlEffect(
   if (primitives.length !== 1 || localName(primitives[0]!) !== 'feDropShadow') return null
   const parameters = dropShadowParameters(primitives[0]!)
   if (!parameters) return null
+  if (parameters.opacity === 0) return ''
   return shadowXml(parameters, emuPerUnit)
 }
 
 function dropShadowParameters(element: XmlElement): FilterParameters | null {
   const input = element.getAttribute('in')
   if (input && input !== 'SourceGraphic') return null
-  const standardDeviation = deviation(element.getAttribute('stdDeviation'), 4)
-  const dx = finiteAttribute(element, 'dx', 0)
-  const dy = finiteAttribute(element, 'dy', 0)
-  const opacity = unitAttribute(element, 'flood-opacity', 0.3)
-  const color = effectColor(element.getAttribute('flood-color'))
+  // SVG filter defaults and flood paint follow Filter Effects Level 1:
+  // https://www.w3.org/TR/filter-effects-1/
+  const inline = parseInlineStyle(element.getAttribute('style'))
+  if ([...inline.keys()].some((name) => name !== 'flood-color' && name !== 'flood-opacity')) return null
+  const standardDeviation = deviation(element.getAttribute('stdDeviation'), 2)
+  const dx = finiteAttribute(element, 'dx', 2)
+  const dy = finiteAttribute(element, 'dy', 2)
+  const opacity = floodOpacity(presentationValue(element, 'flood-opacity'))
+  const color = parseColor(presentationValue(element, 'flood-color') ?? '#000000')
   if (
     standardDeviation === null ||
     dx === null ||
@@ -53,7 +58,7 @@ function dropShadowParameters(element: XmlElement): FilterParameters | null {
   ) {
     return null
   }
-  return { standardDeviation, dx, dy, opacity, color }
+  return { standardDeviation, dx, dy, opacity: opacity * color.alpha, color: color.rgb }
 }
 
 function shadowXml(parameters: FilterParameters, emuPerUnit: number): string {
@@ -100,17 +105,13 @@ function finiteAttribute(
   return Number.isFinite(number) ? number : null
 }
 
-function unitAttribute(
-  element: XmlElement | undefined,
-  name: string,
-  fallback: number
-): number | null {
-  const value = finiteAttribute(element, name, fallback)
-  return value !== null && value >= 0 && value <= 1 ? value : null
-}
-
-function effectColor(value: string | null | undefined): string | null {
-  return parseColor(value || '#000000')?.rgb ?? null
+function floodOpacity(value: string | null): number | null {
+  if (value === null) return 1
+  const source = value.trim()
+  if (!/^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?%?$/iu.test(source)) return null
+  const number = Number.parseFloat(source)
+  if (!Number.isFinite(number)) return null
+  return Math.max(0, Math.min(1, source.endsWith('%') ? number / 100 : number))
 }
 
 function paintReference(value: string): string | null {

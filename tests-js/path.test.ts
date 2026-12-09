@@ -50,6 +50,16 @@ describe('portable SVG path conversion', () => {
     expect(() => parseSvgPath('M0 0 A10 10 0 2 1 10 10')).toThrow('invalid flag')
   })
 
+  test('accumulates normal line and cubic control-point bounds after transformation', () => {
+    const geometry = pathToDrawingMlGeometry('M -4 3 C -9 6 8 -5 12 1 L 1 8 Z', {
+      emuPerUnit: 100,
+      transform: [-2, 0, 0, 3, 10, -1]
+    })
+    expect(geometry.bounds).toEqual({ x: -14, y: -16, width: 42, height: 39 })
+    expect(geometry.xml).toContain('w="4200" h="3900"')
+    expect(geometry.xml).toContain('<a:cubicBezTo>')
+  })
+
   test('applies an affine matrix before calculating exact geometry bounds', () => {
     const geometry = pathToDrawingMlGeometry('M 0 0 L 10 0 L 10 20 Z', {
       emuPerUnit: 12_700,

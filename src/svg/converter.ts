@@ -751,16 +751,16 @@ function wrapGroup(
   shapes: readonly ConvertedShape[],
   state: ConversionState
 ): string {
-  const left = Math.min(group.x, ...shapes.map((shape) => shape.geometry.x))
-  const top = Math.min(group.y, ...shapes.map((shape) => shape.geometry.y))
-  const right = Math.max(
-    group.x + group.width,
-    ...shapes.map((shape) => shape.geometry.x + shape.geometry.width)
-  )
-  const bottom = Math.max(
-    group.y + group.height,
-    ...shapes.map((shape) => shape.geometry.y + shape.geometry.height)
-  )
+  let left = group.x
+  let top = group.y
+  let right = group.x + group.width
+  let bottom = group.y + group.height
+  for (const { geometry } of shapes) {
+    left = Math.min(left, geometry.x)
+    top = Math.min(top, geometry.y)
+    right = Math.max(right, geometry.x + geometry.width)
+    bottom = Math.max(bottom, geometry.y + geometry.height)
+  }
   const x = toEmu(left, state.emuPerUnit)
   const y = toEmu(top, state.emuPerUnit)
   const width = Math.max(1, toEmu(right - left, state.emuPerUnit))

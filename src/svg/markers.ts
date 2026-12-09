@@ -115,7 +115,7 @@ function isAnchoredRightPointingTriangle(
     x > viewX + viewWidth + tolerance ||
     y < viewY - tolerance ||
     y > viewY + viewHeight + tolerance)) return false
-  const maximumX = Math.max(...points.map(([x]) => x))
+  const maximumX = points.reduce((maximum, [x]) => Math.max(maximum, x), -Infinity)
   const tips = points.filter(([x]) => approximatelyEqual(x, maximumX, tolerance))
   if (tips.length !== 1) return false
   const tip = tips[0]!
