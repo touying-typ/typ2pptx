@@ -998,5 +998,68 @@ describe('browser-compatible editable presentation writer', () => {
 
     expect(slide.match(/Editable Typst text/gu)).toHaveLength(2)
     expect(slide.match(/<a:pPr rtl="1"/gu)).toHaveLength(1)
+    const shapes = new DOMParser().parseFromString(slide, 'application/xml').getElementsByTagName('p:sp')
+    const ltr = shapes.item(0)!
+    const rtl = shapes.item(1)!
+    expect(ltr.getElementsByTagName('a:t').item(0)?.textContent).toBe('Evidence')
+    expect(rtl.getElementsByTagName('a:t').item(0)?.textContent).toBe('مرحبا بالعالم')
+    const position = (shape: typeof rtl) => ({
+      x: Number(shape.getElementsByTagName('a:off').item(0)?.getAttribute('x')),
+      width: Number(shape.getElementsByTagName('a:ext').item(0)?.getAttribute('cx'))
+    })
+    const left = position(ltr)
+    const right = position(rtl)
+    expect(left.x).toBe(20 * 12_700)
+    expect(left.width).toBeLessThan(60 * 12_700)
+    expect(right.x).toBeGreaterThan(75 * 12_700)
+    expect(right.x + right.width).toBeCloseTo(200 * 12_700, 0)
+    expect(rtl.getElementsByTagName('a:pPr').item(0)?.getAttribute('algn')).toBe('r')
+    expect(result.warnings.some((warning) => warning.includes('Mixed-direction'))).toBe(true)
+  })
+
+  test('reports cross-layer blend dependencies rather than exporting altered artwork', async () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 60">
+      <rect width="20" height="20" fill="red" style="mix-blend-mode:multiply"/>
+    </svg>`
+    const model: PresentationExportModel = {
+      pages: [{
+        pageIndex: 0, width: 100, height: 60,
+        fallbackLayers: [{ kind: 'fallback', paintOrder: 1, svg }],
+        elements: [{ kind: 'rectangle', paintOrder: 0,
+          x: 0, y: 0, width: 20, height: 20, fillColor: '#00ff00' }],
+        fallbackTextCount: 0, fallbackShapeCount: 1
+      }],
+      fonts: [], editableTextCount: 0, editableShapeCount: 1,
+      fallbackTextCount: 0, fallbackShapeCount: 1, warnings: []
+    }
+    await expect(createEditablePptx({ title: 'Cross-layer blend', model }))
+      .rejects.toThrow('use Visual output for cross-layer blending')
+
+    // A single self-contained blend layer preserves both objects in its SVG.
+    const selfContained: PresentationExportModel = {
+      ...model, editableShapeCount: 0,
+      pages: [{
+        ...model.pages[0]!, elements: [],
+        fallbackLayers: [{ kind: 'fallback', paintOrder: 0, svg: svg.replace(
+          '<rect width="20" height="20" fill="red"',
+          '<rect width="20" height="20" fill="#00ff00"/><rect width="20" height="20" fill="red"'
+        ) }]
+      }]
+    }
+    let residual = ''
+    const result = await createEditablePptx({
+      title: 'Self-contained blend', model: selfContained,
+      residualSvgRasterizer: async ({ svg }) => { residual = svg; return PNG_1X1_ALT }
+    })
+    expect(result.nativeVectorShapeCount).toBe(0)
+    expect(residual).toContain('fill="#00ff00"')
+    expect(residual).toContain('mix-blend-mode:multiply')
+
+    const withBackground: PresentationExportModel = {
+      ...selfContained,
+      pages: [{ ...selfContained.pages[0]!, background: { kind: 'solid', color: '#ffffff' } }]
+    }
+    await expect(createEditablePptx({ title: 'Separate background blend', model: withBackground }))
+      .rejects.toThrow('use Visual output for cross-layer blending')
   })
 })

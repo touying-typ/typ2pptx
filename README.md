@@ -26,7 +26,7 @@ The portable pipeline currently preserves:
   exact baseline spacing when paragraph identity, line order, bounds, and alignment all agree;
 - compiler-tagged raw blocks as one copyable text object with token styling and blank lines, plus
   compiler-tagged simple equations with native baseline offsets;
-- compiler-provided RTL direction on isolated text objects without geometry-merging bidi runs;
+- compiler-provided RTL direction on isolated text objects without geometry-merging bidi runs; mixed-direction shared line boxes are isolated using the original run positions;
 - namespace-aware normalization that keeps one DrawingML paragraph-properties node for styled runs
   and soft line breaks, and emits each Office SVG namespace declaration exactly once instead of
   relying on PowerPoint's repair tolerance;
@@ -36,7 +36,7 @@ The portable pipeline currently preserves:
 - non-default gradient geometry, unresolved stylesheets and length units, non-identity or nested SVG viewports, and composited opacity are retained as residual SVG;
 - SVG filters (including shadows) and line markers are kept in residual SVG/PNG layers because native effects and arrowheads cannot guarantee equivalent clipping, geometry or paint;
 - compiler-provided paint order across editable objects and fallback SVG segments, plus the original
-  SVG order inside every segment;
+  SVG order inside every segment; blend-dependent SVG paint retains its complete original SVG backdrop;
 - an SVG source plus a PNG compatibility image for each residual layer.
 
 Tylina uses Rust/WASM `resvg` for deterministic residual PNGs in Web Workers. The standalone core also
@@ -64,6 +64,10 @@ compiler-owned line/native paragraph box or as explicitly isolated. The portable
 geometry-merges text. Proven consecutive fixed lines may share one text box without becoming
 reflowable; unequal indentation, bounds, spacing, or alignment keeps them as independent line or
 isolated objects. Unsupported paint and transforms stay in ordered SVG/PNG layers.
+A fallback SVG that samples its backdrop (such as `mix-blend-mode`) stays intact rather than being
+split into editable geometry and independent images. When the compiler has already separated its
+backdrop into earlier paint layers or a page background, editable export reports that limitation
+instead of silently changing the compositing; use Visual output to preserve the complete page.
 
 Focused Arial/CJK paragraph, alignment, table, explicit-spacing, fixed-line, raw, simple-equation,
 hanging-indent, and isolated RTL fixtures open and render in real PowerPoint. A 31-page Touying

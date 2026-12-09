@@ -50,6 +50,30 @@ describe('portable SVG path conversion', () => {
     expect(() => parseSvgPath('M0 0 A10 10 0 2 1 10 10')).toThrow('invalid flag')
   })
 
+  test('normalizes arcs independently of finite coordinate scale and preserves endpoints', () => {
+    const compact = 'M0.002 0 A0.002 0.002 0 0 1 0 0.002'
+    const normalized = normalizeSvgPath(parseSvgPath(compact))
+    expect(normalized.at(-1)?.values.slice(-2)).toEqual([0, 0.002])
+    const scaled = pathToDrawingMlGeometry(compact, { transform: [5000, 0, 0, 5000, 0, 0] })
+    const ordinary = pathToDrawingMlGeometry('M10 0 A10 10 0 0 1 0 10')
+    expect(scaled.xml).toBe(ordinary.xml)
+    expect(scaled.bounds.x).toBeCloseTo(ordinary.bounds.x, 10)
+    expect(scaled.bounds.y).toBeCloseTo(ordinary.bounds.y, 10)
+    expect(scaled.bounds.width).toBeCloseTo(ordinary.bounds.width, 10)
+    expect(scaled.bounds.height).toBeCloseTo(ordinary.bounds.height, 10)
+
+    const compactEllipse = 'M0.002 0.001 A0.003 0.002 30 1 0 0.004 0.003'
+    const normalizedEllipse = normalizeSvgPath(parseSvgPath(compactEllipse))
+    expect(normalizedEllipse.at(-1)?.values.slice(-2)).toEqual([0.004, 0.003])
+    const scaledEllipse = pathToDrawingMlGeometry(compactEllipse, {
+      transform: [5000, 0, 0, 5000, 0, 0]
+    })
+    const ordinaryEllipse = pathToDrawingMlGeometry('M10 5 A15 10 30 1 0 20 15')
+    expect(scaledEllipse.xml).toBe(ordinaryEllipse.xml)
+    expect(scaledEllipse.bounds.width).toBeCloseTo(ordinaryEllipse.bounds.width, 10)
+    expect(scaledEllipse.bounds.height).toBeCloseTo(ordinaryEllipse.bounds.height, 10)
+  })
+
   test('accumulates normal line and cubic control-point bounds after transformation', () => {
     const geometry = pathToDrawingMlGeometry('M -4 3 C -9 6 8 -5 12 1 L 1 8 Z', {
       emuPerUnit: 100,

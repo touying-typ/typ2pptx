@@ -61,6 +61,8 @@ export interface SvgDrawingMlResult {
   drawingMl: string
   residualSvg: string
   residualHasVisualContent: boolean
+  /** This SVG must retain its backdrop; it cannot be split into paint layers. */
+  requiresOriginalBackdrop: boolean
   layers: SvgDrawingMlLayer[]
   nativeShapeCount: number
   unsupportedElementCount: number
@@ -149,13 +151,17 @@ export function convertSvgToDrawingMl(
     unsupportedElementCount: 0,
     warnings: new Set()
   }
+  const originalHasVisualContent = hasVisualContent(root)
+  const requiresOriginalBackdrop = originalHasVisualContent && containsBackdropDependentPaint(root)
   // Native geometry is expressed in page coordinates. Leave SVGs requiring
-  // an unresolved stylesheet or viewport mapping intact for the SVG renderer.
-  if (hasVisualContent(root) && (
-    containsEmbeddedStylesheet(root) || !identityRootViewport(root, options.viewport)
+  // an unresolved stylesheet, viewport mapping or original backdrop intact
+  // for the SVG renderer, rather than changing the compositing boundary.
+  if (originalHasVisualContent && (
+    requiresOriginalBackdrop || containsEmbeddedStylesheet(root) || !identityRootViewport(root, options.viewport)
   )) {
-    retainResidual(root, countVisualLeaves(root),
-      'An SVG stylesheet or non-identity root viewport remains in the fallback layer.', state, true)
+    retainResidual(root, countVisualLeaves(root), requiresOriginalBackdrop
+      ? 'Blend-dependent SVG artwork retains its complete source backdrop in one fallback layer.'
+      : 'An SVG stylesheet or non-identity root viewport remains in the fallback layer.', state, true)
   } else {
     processElement(root, {
       matrix: IDENTITY_MATRIX,
@@ -174,6 +180,7 @@ export function convertSvgToDrawingMl(
       .join(''),
     residualSvg: new XMLSerializer().serializeToString(document),
     residualHasVisualContent,
+    requiresOriginalBackdrop,
     layers,
     nativeShapeCount: state.shapes.length,
     unsupportedElementCount: state.unsupportedElementCount,
@@ -899,6 +906,23 @@ const GEOMETRY_LENGTHS: Readonly<Record<string, readonly string[]>> = {
 function supportedGeometryLengths(element: XmlElement): boolean {
   return (GEOMETRY_LENGTHS[localName(element)] ?? []).every((name) =>
     supportedUserLength(presentationValue(element, name)))
+}
+
+function containsBackdropDependentPaint(element: XmlElement): boolean {
+  const blend = presentationValue(element, 'mix-blend-mode')
+  if (blend !== null && blend.trim().toLocaleLowerCase() !== 'normal') return true
+  // Browser SVG filter inputs can also sample an earlier painted backdrop.
+  if (['in', 'in2'].some((name) =>
+    ['BackgroundImage', 'BackgroundAlpha'].includes(element.getAttribute(name)?.trim() ?? '')
+  )) return true
+  // Stylesheets are retained intact by a separate gate. Conservatively
+  // recognize backdrop-dependent declarations in them as well.
+  if (localName(element) === 'style' &&
+    [...(element.textContent ?? '').matchAll(/\bmix-blend-mode\s*:\s*([^;}]+)/giu)]
+      .some((match) => match[1]!.trim().toLocaleLowerCase().replace(/\s*!important$/u, '') !== 'normal')) {
+    return true
+  }
+  return childElements(element).some(containsBackdropDependentPaint)
 }
 
 function containsEmbeddedStylesheet(element: XmlElement): boolean {

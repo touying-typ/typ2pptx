@@ -91,6 +91,12 @@ export interface PresentationVectorGroup {
 export interface PresentationFallbackLayer {
   kind: 'fallback'
   paintOrder: number
+  /**
+   * Self-contained page-space SVG paint. Blend-dependent artwork must
+   * include the complete backdrop in the same layer. Separate earlier
+   * compiler paint or page backgrounds cannot be reconstructed by the
+   * editable exporter; use Visual output in that case.
+   */
   svg: string
 }
 

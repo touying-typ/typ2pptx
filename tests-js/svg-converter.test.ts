@@ -786,6 +786,44 @@ describe('portable SVG to DrawingML conversion', () => {
     expect(result.drawingMl).toContain('<a:cubicBezTo>')
   })
 
+  test('retains the complete backdrop of blend-dependent SVG artwork', async () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 72">
+      <rect x="6" y="6" width="24" height="24" fill="#00ff00"/>
+      <rect x="6" y="6" width="24" height="24" fill="#ff0000" style="mix-blend-mode:multiply"/>
+    </svg>`
+    const result = convertSvgToDrawingMl(svg)
+    expect(result.requiresOriginalBackdrop).toBe(true)
+    expect(result.nativeShapeCount).toBe(0)
+    expect(result.layers).toHaveLength(1)
+    expect(result.residualSvg).toContain('fill="#00ff00"')
+    expect(result.residualSvg).toContain('mix-blend-mode:multiply')
+    const wasm = readFileSync(createRequire(import.meta.url).resolve('@resvg/resvg-wasm/index_bg.wasm'))
+    const rasterize = createResvgWasmRasterizer(wasm)
+    const render = (source: string) => rasterize({ svg: source, width: 96, height: 72 })
+    const expected = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 72">' +
+      '<rect x="6" y="6" width="24" height="24" fill="#000000"/></svg>'
+    expect(await render(result.residualSvg)).toBe(await render(svg))
+    expect(await render(result.residualSvg)).toBe(await render(expected))
+    expect(await render(result.residualSvg)).not.toBe(await render(svg.replace(
+      '<rect x="6" y="6" width="24" height="24" fill="#00ff00"/>', ''
+    )))
+  })
+
+  test('retains SVG filter inputs sampling the original backdrop', () => {
+    const result = convertSvgToDrawingMl(`
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <defs><filter id="background"><feBlend in="SourceGraphic" in2="BackgroundImage"
+          mode="multiply"/></filter></defs>
+        <rect width="20" height="20" fill="green"/>
+        <rect width="10" height="10" fill="red" filter="url(#background)"/>
+      </svg>
+    `)
+    expect(result.requiresOriginalBackdrop).toBe(true)
+    expect(result.nativeShapeCount).toBe(0)
+    expect(result.layers).toHaveLength(1)
+    expect(result.residualSvg).toContain('fill="green"')
+  })
+
   test('rejects XML with parser errors or external use references', () => {
     expect(() => convertSvgToDrawingMl('<svg><path></svg>')).toThrow('invalid SVG')
     expect(() => convertSvgToDrawingMl(`

@@ -332,8 +332,8 @@ function arcToCubics(
   x2: number,
   y2: number
 ): SvgPathCommand[] {
-  if (Math.abs(x1 - x2) < 1e-10 && Math.abs(y1 - y2) < 1e-10) return []
-  if (sourceRx < 1e-10 || sourceRy < 1e-10) {
+  if (x1 === x2 && y1 === y2) return []
+  if (sourceRx === 0 || sourceRy === 0) {
     return [{ command: 'L', values: [x2, y2] }]
   }
   const phi = (angle * Math.PI) / 180
@@ -345,45 +345,47 @@ function arcToCubics(
   const y1Prime = -sinPhi * dx + cosPhi * dy
   let rx = sourceRx
   let ry = sourceRy
-  const scale = (x1Prime * x1Prime) / (rx * rx) + (y1Prime * y1Prime) / (ry * ry)
-  if (scale > 1) {
-    const factor = Math.sqrt(scale)
-    rx *= factor
-    ry *= factor
+  let u = x1Prime / rx
+  let v = y1Prime / ry
+  let distance = Math.hypot(u, v)
+  if (!(distance > 0) || !Number.isFinite(distance)) {
+    throw new SvgPathSyntaxError('SVG arc center cannot be normalized')
   }
-  const rx2 = rx * rx
-  const ry2 = ry * ry
-  const xPrime2 = x1Prime * x1Prime
-  const yPrime2 = y1Prime * y1Prime
-  const numerator = Math.max(rx2 * ry2 - rx2 * yPrime2 - ry2 * xPrime2, 0)
-  const denominator = rx2 * yPrime2 + ry2 * xPrime2
-  let factor = denominator > 1e-10 ? Math.sqrt(numerator / denominator) : 0
-  if (largeArc === sweep) factor = -factor
-  const centerXPrime = factor * rx * y1Prime / ry
-  const centerYPrime = -factor * ry * x1Prime / rx
+  if (distance > 1) {
+    rx *= distance
+    ry *= distance
+    u /= distance
+    v /= distance
+    distance = 1
+  }
+  // Solve the endpoint-to-center problem in unit-circle coordinates.
+  // The original quartic-distance denominator shrinks with coordinate scale;
+  // an absolute cutoff incorrectly changes perfectly ordinary small arcs.
+  const sign = largeArc === sweep ? -1 : 1
+  const centerDistance = sign * Math.sqrt(Math.max(0, 1 - distance * distance))
+  const centerU = centerDistance * (v / distance)
+  const centerV = -centerDistance * (u / distance)
+  const centerXPrime = rx * centerU
+  const centerYPrime = ry * centerV
   const centerX = cosPhi * centerXPrime - sinPhi * centerYPrime + (x1 + x2) / 2
   const centerY = sinPhi * centerXPrime + cosPhi * centerYPrime + (y1 + y2) / 2
-  const vectorAngle = (ux: number, uy: number, vx: number, vy: number) => {
-    const denominator = Math.hypot(ux, uy) * Math.hypot(vx, vy)
-    if (denominator < 1e-10) return 0
-    const radians = Math.acos(Math.max(-1, Math.min(1, (ux * vx + uy * vy) / denominator)))
-    return ux * vy - uy * vx < 0 ? -radians : radians
-  }
-  const start = vectorAngle(
-    1,
-    0,
-    (x1Prime - centerXPrime) / rx,
-    (y1Prime - centerYPrime) / ry
-  )
-  let delta = vectorAngle(
-    (x1Prime - centerXPrime) / rx,
-    (y1Prime - centerYPrime) / ry,
-    (-x1Prime - centerXPrime) / rx,
-    (-y1Prime - centerYPrime) / ry
-  )
+  const startU = u - centerU
+  const startV = v - centerV
+  const endU = -u - centerU
+  const endV = -v - centerV
+  const start = Math.atan2(startV, startU)
+  let delta = Math.atan2(startU * endV - startV * endU, startU * endU + startV * endV)
   if (!sweep && delta > 0) delta -= 2 * Math.PI
   if (sweep && delta < 0) delta += 2 * Math.PI
-  const segments = Math.max(1, Math.ceil(Math.abs(delta) / (Math.PI / 2)))
+  if (![rx, ry, centerX, centerY, start, delta].every(Number.isFinite) || delta === 0) {
+    throw new SvgPathSyntaxError('SVG arc center or angle cannot be represented')
+  }
+  const quarterTurns = Math.abs(delta) / (Math.PI / 2)
+  // Avoid adding a redundant segment for an exact quadrant that rounded
+  // infinitesimally above an integer during dimensionless angle calculation.
+  const roundedTurns = Math.round(quarterTurns)
+  const segments = Math.max(1, Math.abs(quarterTurns - roundedTurns) <=
+    8 * Number.EPSILON * Math.max(1, quarterTurns) ? roundedTurns : Math.ceil(quarterTurns))
   const step = delta / segments
   const alpha = (4 / 3) * Math.tan(step / 4)
   const transform = (x: number, y: number): readonly [number, number] => [
@@ -397,7 +399,9 @@ function arcToCubics(
       Math.sin(first) + alpha * Math.cos(first))
     const c2 = transform(Math.cos(second) + alpha * Math.sin(second),
       Math.sin(second) - alpha * Math.cos(second))
-    const end = transform(Math.cos(second), Math.sin(second))
+    const end = index === segments - 1
+      ? [x2, y2]
+      : transform(Math.cos(second), Math.sin(second))
     return { command: 'C', values: [...c1, ...c2, ...end] }
   })
 }

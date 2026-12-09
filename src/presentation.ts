@@ -80,7 +80,7 @@ export async function createEditablePptx(
     await addPageBackground(request, slide, page)
     const vectorLayers: SlideArchivePatch['vectorLayers'] = []
     const residualLayers: SlideArchivePatch['residualLayers'] = []
-    const paintLayers = orderedPaintLayers(page)
+    const paintLayers = isolateMixedDirectionLines(orderedPaintLayers(page), warnings)
     let pageHasResidual = false
     let archiveLayerNumber = 0
     let fallbackLayerNumber = 0
@@ -115,6 +115,13 @@ export async function createEditablePptx(
         vectorGroups: page.vectorGroups,
         viewport: { width: page.width, height: page.height }
       })
+      // A standalone SVG can preserve its internal backdrop, but an already
+      // separated compiler layer cannot reconstruct earlier editable paint.
+      if (converted.requiresOriginalBackdrop && (paintOffset > 0 || page.background)) {
+        throw new Error(
+          'Blend-dependent SVG requires its complete original backdrop in one layer; use Visual output for cross-layer blending'
+        )
+      }
       nativeVectorShapeCount += converted.nativeShapeCount
       pageHasResidual ||= converted.residualHasVisualContent
       for (const warning of converted.warnings) warnings.add(warning)
@@ -242,6 +249,31 @@ function orderedPaintLayers(page: PresentationPageModel): PresentationPaintLayer
   ].sort((left, right) => left.paintOrder - right.paintOrder)
 }
 
+function isolateMixedDirectionLines(
+  layers: readonly PresentationPaintLayer[],
+  warnings: Set<string>
+): PresentationPaintLayer[] {
+  const directions = new Map<string, boolean>()
+  const mixed = new Set<string>()
+  for (const layer of layers) {
+    if (layer.kind !== 'text' || !layer.textBox || !layer.text) continue
+    const id = layer.textBox.id
+    const previous = directions.get(id)
+    if (previous !== undefined && previous !== layer.rtl) mixed.add(id)
+    else directions.set(id, layer.rtl)
+  }
+  if (mixed.size === 0) return [...layers]
+  warnings.add('Mixed-direction compiler text boxes remain isolated to preserve run positions.')
+  // The original line metadata has already been validated. Once a line must
+  // be split, applying its full bounds to each run relocates every fragment.
+  // Isolate only those lines and keep each compiler-positioned run's bounds.
+  return layers.map((layer) =>
+    layer.kind === 'text' && layer.textBox && mixed.has(layer.textBox.id)
+      ? { ...layer, textBox: null }
+      : layer
+  )
+}
+
 function addEditableLinks(
   pptx: PptxGenJS,
   slide: PptxGenJS.Slide,
@@ -340,7 +372,7 @@ function addEditableText(
     rtlMode: visible[0]!.rtl,
     fit: 'none',
     wrap: textBox?.reflow === true,
-    ...(container ? { align: container.alignment } : {}),
+    align: container?.alignment ?? (visible[0]!.rtl ? 'right' : 'left'),
     ...(fixed?.lineSpacing || textBox?.lineSpacing
       ? { lineSpacing: fixed?.lineSpacing ?? textBox?.lineSpacing }
       : {}),
