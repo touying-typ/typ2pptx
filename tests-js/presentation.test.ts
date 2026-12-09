@@ -871,6 +871,40 @@ describe('browser-compatible editable presentation writer', () => {
     expect(slide).toContain('<p:grpSp>')
   })
 
+  test('preserves a smaller same-baseline inline text run without script compensation', async () => {
+    const textBox = {
+      id: 'line', paragraphId: 'paragraph', lineIndex: 0, x: 20, width: 140,
+      alignment: 'left' as const, reflow: false
+    }
+    const result = await createEditablePptx({
+      title: 'Mixed font sizes',
+      model: {
+        pages: [{
+          pageIndex: 0, width: 240, height: 135, fallbackLayers: [],
+          elements: [{
+            kind: 'text', paintOrder: 0, x: 20, y: 30, width: 55, height: 24, baseline: 50,
+            text: 'Normal ', fontFamily: 'Aptos', fontSize: 20, color: '#000000',
+            bold: false, italic: false, rtl: false, textBox
+          }, {
+            kind: 'text', paintOrder: 1, x: 75, y: 40, width: 25, height: 12, baseline: 50,
+            text: 'Small', fontFamily: 'Aptos', fontSize: 10, color: '#000000',
+            bold: false, italic: false, rtl: false, textBox
+          }],
+          fallbackTextCount: 0, fallbackShapeCount: 0
+        }],
+        fonts: ['Aptos'], editableTextCount: 2, editableShapeCount: 0,
+        fallbackTextCount: 0, fallbackShapeCount: 0, warnings: []
+      }
+    })
+    const slide = strFromU8(unzipSync(result.bytes)['ppt/slides/slide1.xml'])
+    const runs = new DOMParser().parseFromString(slide, 'application/xml').getElementsByTagName('a:r')
+    const small = Array.from({ length: runs.length }, (_, index) => runs.item(index))
+      .find((run) => run?.getElementsByTagName('a:t').item(0)?.textContent === 'Small')
+    const properties = small?.getElementsByTagName('a:rPr').item(0)
+    expect(properties?.getAttribute('sz')).toBe('1000')
+    expect(properties?.hasAttribute('baseline')).toBe(false)
+  })
+
   test('writes an explicit East Asian typeface for editable CJK text', async () => {
     const result = await createEditablePptx({
       title: 'CJK text',

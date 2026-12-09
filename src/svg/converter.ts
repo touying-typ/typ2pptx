@@ -19,6 +19,7 @@ import {
   DEFAULT_SVG_STYLE,
   drawingMlFill,
   drawingMlStroke,
+  presentationValue,
   resolveStyle,
   supportsDrawingMlStyle,
   type SvgStyleContext
@@ -71,6 +72,7 @@ export type SvgDrawingMlLayer =
 interface ConversionState {
   document: XmlDocument
   defs: Map<string, XmlElement>
+  referencedIds: ReadonlySet<string>
   emuPerUnit: number
   nextShapeId: number
   shapes: ConvertedShape[]
@@ -135,7 +137,9 @@ export function convertSvgToDrawingMl(
   }
   const state: ConversionState = {
     document,
-    defs: collectDefs(root),
+    // Keep reference targets independent of the residual tree being pruned.
+    defs: collectDefs(root.cloneNode(true) as XmlElement),
+    referencedIds: collectReferencedIds(root),
     emuPerUnit: positiveFinite(options.emuPerUnit ?? 12_700, 'EMU scale'),
     nextShapeId: options.firstShapeId ?? 2,
     shapes: [],
@@ -152,6 +156,7 @@ export function convertSvgToDrawingMl(
   const residualHasVisualContent = hasVisualContent(root)
   const layers = materializePaintLayers(document, state, options.vectorGroups ?? [])
   stripResidualLayerAttributes(document)
+  restoreMissingReferences(document, state.defs)
   return {
     drawingMl: layers
       .filter((layer) => layer.kind === 'drawingMl')
@@ -182,10 +187,11 @@ function processElement(
   element: XmlElement,
   parent: ConversionContext,
   state: ConversionState,
-  mutate: boolean
+  mutate: boolean,
+  referenceRoot = false
 ): boolean {
   const tag = localName(element)
-  if (NON_VISUAL_TAGS.has(tag)) return false
+  if (NON_VISUAL_TAGS.has(tag) && !(referenceRoot && tag === 'symbol')) return false
   const style = resolveStyle(element, parent.style)
   const ownMatrix = parseTransformList(element.getAttribute('transform'))
   const matrix = multiplyMatrices(parent.matrix, ownMatrix)
@@ -209,12 +215,28 @@ function processElement(
       mutate
     )
   }
-  if (tag === 'g' || tag === 'svg' || tag === 'a') {
+  if (tag === 'g' || tag === 'svg' || tag === 'a' || tag === 'symbol') {
+    // A container with dependants must not become a partially-pruned ID
+    // target in the fallback SVG. Keep its painted instance intact.
+    if (mutate && state.referencedIds.has(element.getAttribute('id') ?? '')) {
+      return retainResidual(element, countVisualLeaves(element),
+        'A referenced SVG container remains intact in the fallback layer.', state, mutate)
+    }
+    if (referenceRoot && (tag === 'symbol' || tag === 'svg') &&
+      ['viewBox', 'width', 'height', 'x', 'y'].some((name) => element.hasAttribute(name))) {
+      return retainResidual(element, Math.max(1, countVisualLeaves(element)),
+        'An SVG reference with its own viewport remains in the fallback layer.', state, mutate)
+    }
     processChildren(element, context, state, mutate)
     return !hasVisualContent(element)
   }
   if (tag === 'use') return convertUse(element, context, state, mutate)
 
+  const strokeScale = uniformStrokeScale(context.matrix, context.style)
+  if (strokeScale === null) {
+    return retainResidual(element, 1,
+      'A non-uniformly transformed SVG stroke remains in the fallback layer.', state, mutate)
+  }
   const geometry = shapeGeometry(element, context, state)
   if (!geometry) {
     return retainResidual(
@@ -230,7 +252,7 @@ function processElement(
   }
   appendNativeShape(state, {
     geometry,
-    xml: wrapShape(element, geometry, context.style, effect, state),
+    xml: wrapShape(element, geometry, context.style, effect, strokeScale, state),
     fromUse: context.fromUse
   })
   return true
@@ -266,11 +288,7 @@ function convertUse(
   const unsupportedBefore = state.unsupportedElementCount
   const shapeIdBefore = state.nextShapeId
   const layersBefore = clonePaintLayers(state.paintLayers)
-  if (localName(referenced) === 'symbol' || localName(referenced) === 'g') {
-    processChildren(referenced, translated, state, false)
-  } else {
-    processElement(referenced, translated, state, false)
-  }
+  processElement(referenced, translated, state, false, true)
   if (state.unsupportedElementCount > unsupportedBefore) {
     state.shapes.splice(before)
     state.paintLayers = layersBefore
@@ -354,7 +372,7 @@ function materializePaintLayers(
         nativeShapeCount: layer.shapes.length
       }
     }
-    const svg = serializeResidualLayer(document, layer.marker)
+    const svg = serializeResidualLayer(document, layer.marker, state.defs)
     residualBytes += new TextEncoder().encode(svg).byteLength
     if (residualBytes > MAX_RESIDUAL_LAYER_BYTES) {
       throw new Error('SVG residual layers exceed the 64 MB conversion budget')
@@ -367,7 +385,9 @@ function materializePaintLayers(
   })
 }
 
-function serializeResidualLayer(document: XmlDocument, marker: string): string {
+function serializeResidualLayer(
+  document: XmlDocument, marker: string, defs: ReadonlyMap<string, XmlElement>
+): string {
   const clone = document.cloneNode(true) as XmlDocument
   const marked = elementsWithResidualMarker(clone)
   for (const element of marked) {
@@ -377,6 +397,7 @@ function serializeResidualLayer(document: XmlDocument, marker: string): string {
       element.parentNode?.removeChild(element)
     }
   }
+  restoreMissingReferences(clone, defs)
   return new XMLSerializer().serializeToString(clone)
 }
 
@@ -585,11 +606,12 @@ function wrapShape(
   geometry: ShapeGeometry,
   style: SvgStyleContext,
   effect: string,
+  strokeScale: number,
   state: ConversionState
 ): string {
   const id = state.nextShapeId++
   const fill = drawingMlFill(style, state.defs)
-  const stroke = drawingMlStroke(element, style, state.defs, state.emuPerUnit)
+  const stroke = drawingMlStroke(element, style, state.defs, state.emuPerUnit * strokeScale)
   return '<p:sp><p:nvSpPr>' +
     `<p:cNvPr id="${id}" name="${escapeXml(`${geometry.name} ${id}`)}"/>` +
     `<p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm${geometry.transformAttributes ?? ''}>` +
@@ -710,8 +732,86 @@ function collectDefs(root: XmlElement): Map<string, XmlElement> {
   return result
 }
 
+function collectReferencedIds(root: XmlElement): Set<string> {
+  const ids = new Set<string>()
+  const addUrls = (value: string) => {
+    for (const match of value.matchAll(/url\(\s*['"]?#([^'"\s)]+)['"]?\s*\)/giu)) {
+      ids.add(match[1]!)
+    }
+  }
+  const visit = (element: XmlElement) => {
+    for (let index = 0; index < element.attributes.length; index += 1) {
+      const attribute = element.attributes.item(index)
+      if (!attribute) continue
+      if (attribute.localName === 'href' && attribute.value.startsWith('#')) {
+        ids.add(attribute.value.slice(1))
+      }
+      addUrls(attribute.value)
+    }
+    if (localName(element) === 'style') addUrls(element.textContent ?? '')
+    for (const child of childElements(element)) visit(child)
+  }
+  visit(root)
+  return ids
+}
+
+// Layer pruning can remove the original painted target of an SVG reference.
+// Add only missing referenced targets as non-painted definitions, including
+// their transitive references. Do not duplicate their visible instances.
+function restoreMissingReferences(
+  document: XmlDocument,
+  originalDefs: ReadonlyMap<string, XmlElement>
+): void {
+  const root = document.documentElement
+  if (!root) return
+  const present = collectDefs(root)
+  const pending = [...collectReferencedIds(root)]
+  const visited = new Set<string>()
+  const missing = new Set<XmlElement>()
+  for (let index = 0; index < pending.length; index += 1) {
+    const id = pending[index]!
+    if (visited.has(id)) continue
+    visited.add(id)
+    if (present.has(id)) continue
+    const target = originalDefs.get(id)
+    if (!target) continue
+    missing.add(target)
+    pending.push(...collectReferencedIds(target))
+  }
+  if (missing.size === 0) return
+  const definitions = document.createElementNS(SVG_NAMESPACE, 'defs')
+  for (const target of missing) {
+    let ancestor = target.parentNode
+    let covered = false
+    while (ancestor?.nodeType === 1) {
+      if (missing.has(ancestor as XmlElement)) {
+        covered = true
+        break
+      }
+      ancestor = ancestor.parentNode
+    }
+    if (!covered) definitions.appendChild(target.cloneNode(true))
+  }
+  root.insertBefore(definitions, root.firstChild)
+}
+
+function uniformStrokeScale(matrix: AffineMatrix, style: SvgStyleContext): number | null {
+  if (style.stroke === 'none' || style.strokeWidth <= 0) return 1
+  const [a, b, c, d] = matrix
+  const xScale = Math.hypot(a, b)
+  const yScale = Math.hypot(c, d)
+  const tolerance = 1e-8
+  if (!Number.isFinite(xScale) || !Number.isFinite(yScale) || xScale <= 0 || yScale <= 0 ||
+    Math.abs(xScale - yScale) > tolerance * Math.max(xScale, yScale) ||
+    Math.abs((a / xScale) * (c / yScale) + (b / xScale) * (d / yScale)) > tolerance) return null
+  return xScale
+}
+
 function hasClipOrMask(element: XmlElement): boolean {
-  return ['clip-path', 'mask'].some((name) => Boolean(element.getAttribute(name)))
+  return ['clip-path', 'mask'].some((name) => {
+    const value = presentationValue(element, name)
+    return value !== null && value.trim().toLocaleLowerCase() !== 'none'
+  })
 }
 
 function countVisualLeaves(element: XmlElement): number {

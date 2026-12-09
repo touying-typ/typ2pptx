@@ -566,7 +566,8 @@ function isScriptRun(
   element: PresentationTextElement,
   line: TextLineMetrics
 ): boolean {
-  return element.fontSize < line.fontSize * 0.85
+  return element.fontSize < line.fontSize * 0.85 &&
+    Math.abs(line.baseline - elementBaseline(element)) > line.fontSize * 0.08
 }
 
 function runFontSize(
@@ -584,7 +585,6 @@ function runBaseline(
 ): number | undefined {
   if (!isScriptRun(element, line)) return undefined
   const difference = line.baseline - elementBaseline(element)
-  if (Math.abs(difference) <= line.fontSize * 0.08) return undefined
   const percentage = Math.max(20, Math.min(50, Math.round(
     Math.abs(difference) / line.fontSize * 100
   )))

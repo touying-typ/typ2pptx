@@ -1,6 +1,9 @@
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { describe, expect, test } from 'vitest'
 
 import { convertSvgToDrawingMl } from '../src/svg/converter'
+import { createResvgWasmRasterizer } from '../src/svg/resvg-rasterizer'
 
 describe('portable SVG to DrawingML conversion', () => {
   test('inherits supported paint and opacity from the SVG root', () => {
@@ -236,6 +239,155 @@ describe('portable SVG to DrawingML conversion', () => {
     expect(result.residualSvg).toContain('url(#missing)')
     expect(result.residualSvg).not.toContain('stroke-dasharray="2 2"')
     expect(result.drawingMl).toContain('<a:prstDash val="sysDot"/>')
+  })
+
+  test('retains inline clipping and masking, honoring inline style precedence', () => {
+    const result = convertSvgToDrawingMl(`
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 60">
+        <defs>
+          <clipPath id="clip"><rect width="10" height="10"/></clipPath>
+          <mask id="mask"><rect width="10" height="10" fill="white"/></mask>
+        </defs>
+        <rect width="30" height="30" clip-path="none" style="clip-path:url(#clip)"/>
+        <g style="mask: url(#mask)"><rect width="30" height="30"/></g>
+        <rect width="20" height="20" x="40" style="clip-path:none;mask:none"/>
+      </svg>
+    `)
+    expect(result.nativeShapeCount).toBe(1)
+    expect(result.unsupportedElementCount).toBe(2)
+    expect(result.residualSvg).toContain('style="clip-path:url(#clip)"')
+    expect(result.residualSvg).toContain('style="mask: url(#mask)"')
+  })
+
+  test('applies referenced group transforms, paint and support checks', () => {
+    const result = convertSvgToDrawingMl(`
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <g id="translated" transform="translate(20 30)" fill="red">
+            <rect width="10" height="5"/>
+          </g>
+          <symbol id="symbol" transform="scale(2)" fill="green">
+            <rect width="4" height="5"/>
+          </symbol>
+          <g id="masked" style="mask:url(#mask)"><rect width="10" height="10"/></g>
+          <mask id="mask"><rect width="5" height="5" fill="white"/></mask>
+        </defs>
+        <use href="#translated" x="3" y="4" fill="blue"/>
+        <use href="#symbol" x="50" y="0"/>
+        <use href="#masked"/>
+      </svg>
+    `, { emuPerUnit: 100 })
+    expect(result.nativeShapeCount).toBe(2)
+    expect(result.drawingMl).toContain('<a:off x="2300" y="3400"/>')
+    expect(result.drawingMl).toContain('<a:srgbClr val="FF0000">')
+    expect(result.drawingMl).not.toContain('0000FF')
+    expect(result.drawingMl).toContain('<a:ext cx="800" cy="1000"/>')
+    expect(result.drawingMl).toContain('<a:srgbClr val="008000">')
+    expect(result.residualSvg).toContain('<use href="#masked"')
+  })
+
+  test('retains symbol viewports rather than misplacing their contents', () => {
+    const result = convertSvgToDrawingMl(`
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <defs><symbol id="glyph" viewBox="0 0 10 10"><rect width="10" height="10"/></symbol></defs>
+        <use href="#glyph" width="20" height="30"/>
+      </svg>
+    `)
+    expect(result.nativeShapeCount).toBe(0)
+    expect(result.residualSvg).toContain('<use href="#glyph"')
+  })
+
+  test('scales strokes and keeps anisotropic or sheared strokes residual', () => {
+    const result = convertSvgToDrawingMl(`
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <g transform="scale(10)">
+          <path d="M0 0 L5 0" stroke="red" stroke-width="2" stroke-dasharray="8 8"/>
+        </g>
+        <rect width="10" height="5" transform="rotate(30) scale(2 -2)" stroke="blue"/>
+        <rect width="10" height="5" transform="scale(2 3)" stroke="green"/>
+        <rect width="10" height="5" transform="skewX(20)" stroke="gray"/>
+        <rect width="10" height="5" transform="scale(2 3)" fill="black"/>
+      </svg>
+    `, { emuPerUnit: 100 })
+    expect(result.nativeShapeCount).toBe(3)
+    expect(result.unsupportedElementCount).toBe(2)
+    expect(result.drawingMl).toContain('<a:ln w="2000"')
+    expect(result.drawingMl).toContain('<a:prstDash val="dash"/>')
+    expect(result.drawingMl).toContain('<a:ln w="200"')
+    expect(result.residualSvg).toContain('stroke="green"')
+    expect(result.residualSvg).toContain('stroke="gray"')
+  })
+
+  test('restores painted ID targets as non-painted definitions in residual layers', async () => {
+    const result = convertSvgToDrawingMl(`
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 60">
+        <defs><clipPath id="clip"><rect width="10" height="10" x="30" y="0"/></clipPath></defs>
+        <rect id="painted" width="20" height="20" fill="red"/>
+        <g clip-path="url(#clip)"><use href="#painted" x="30"/></g>
+        <rect width="5" height="5" fill="blue"/>
+        <g clip-path="url(#clip)"><use href="#painted" x="35"/></g>
+      </svg>
+    `)
+    expect(result.nativeShapeCount).toBe(2)
+    const residuals = result.layers.filter((layer) => layer.kind === 'residualSvg')
+    expect(residuals).toHaveLength(2)
+    for (const layer of residuals) {
+      expect(layer.svg).toContain('<defs><rect id="painted"')
+      expect(layer.svg.match(/id="painted"/gu)).toHaveLength(1)
+    }
+    const expected = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 60">
+      <defs><rect id="painted" width="20" height="20" fill="red"/>
+        <clipPath id="clip"><rect width="10" height="10" x="30" y="0"/></clipPath></defs>
+      <g clip-path="url(#clip)"><use href="#painted" x="30"/></g>
+    </svg>`
+    const wasm = readFileSync(createRequire(import.meta.url).resolve('@resvg/resvg-wasm/index_bg.wasm'))
+    const rasterize = createResvgWasmRasterizer(wasm)
+    const rendered = (svg: string) => rasterize({ svg, width: 100, height: 60 })
+    expect(await rendered(residuals[0]!.svg)).toBe(await rendered(expected))
+    expect(await rendered(residuals[0]!.svg)).not.toBe(await rendered(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 60"/>'
+    ))
+  })
+
+  test('preserves referenced container contents across distinct paint layers', () => {
+    const result = convertSvgToDrawingMl(`
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <g id="parent" fill="red">
+          <rect id="child" width="10" height="10"/>
+          <circle r="5"/>
+        </g>
+        <rect width="10" height="10" fill="blue"/>
+        <use href="#parent" x="20" style="clip-path:url(#clip)"/>
+        <defs><clipPath id="clip"><rect width="100" height="100"/></clipPath></defs>
+      </svg>
+    `)
+    const residuals = result.layers.filter((layer) => layer.kind === 'residualSvg')
+    expect(residuals).toHaveLength(2)
+    expect(residuals[1]!.svg).toContain('<defs><g id="parent"')
+    expect(residuals[1]!.svg).toContain('<rect id="child"')
+    expect(residuals[1]!.svg).toContain('<circle r="5"')
+  })
+
+  test('normalizes percent opacity for native fills, strokes and gradient stops', () => {
+    const result = convertSvgToDrawingMl(`
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <defs><linearGradient id="fade">
+          <stop offset="0%" stop-color="red" stop-opacity="20%"/>
+          <stop offset="100%" stop-color="blue" style="stop-opacity:75%"/>
+        </linearGradient></defs>
+        <rect width="20" height="20" fill="green" opacity="50%" fill-opacity="40%"
+          stroke="black" stroke-opacity="25%"/>
+        <rect x="25" width="20" height="20" fill="url(#fade)"/>
+        <g fill-opacity="30%"><rect x="50" width="20" height="20" fill="red"
+          fill-opacity="70%"/></g>
+      </svg>
+    `)
+    expect(result.nativeShapeCount).toBe(3)
+    expect(result.drawingMl).toContain('<a:alpha val="20000"/>')
+    expect(result.drawingMl).toContain('<a:alpha val="12500"/>')
+    expect(result.drawingMl).toContain('<a:alpha val="75000"/>')
+    expect(result.drawingMl).toContain('<a:alpha val="70000"/>')
+    expect(result.drawingMl).toMatch(/<a:srgbClr val="FF0000"><a:alpha val="20000"\/>/u)
   })
 
   test('rejects XML with parser errors or external use references', () => {

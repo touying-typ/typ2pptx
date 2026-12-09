@@ -58,14 +58,14 @@ export function resolveStyle(
   parent: SvgStyleContext
 ): SvgStyleContext {
   const inline = parseInlineStyle(element.getAttribute('style'))
-  const value = (name: string): string | null => element.getAttribute(name) || inline.get(name) || null
+  const value = (name: string): string | null => inline.get(name) || element.getAttribute(name) || null
   return {
     fill: value('fill') ?? parent.fill,
     stroke: value('stroke') ?? parent.stroke,
     strokeWidth: finiteNonNegative(value('stroke-width'), parent.strokeWidth),
     opacity: parent.opacity * finiteUnit(value('opacity'), 1),
-    fillOpacity: parent.fillOpacity * finiteUnit(value('fill-opacity'), 1),
-    strokeOpacity: parent.strokeOpacity * finiteUnit(value('stroke-opacity'), 1),
+    fillOpacity: finiteUnit(value('fill-opacity'), parent.fillOpacity),
+    strokeOpacity: finiteUnit(value('stroke-opacity'), parent.strokeOpacity),
     lineCap: value('stroke-linecap') ?? parent.lineCap,
     lineJoin: value('stroke-linejoin') ?? parent.lineJoin,
     dashArray: value('stroke-dasharray') ?? parent.dashArray,
@@ -79,7 +79,7 @@ export function supportsDrawingMlStyle(
   defs: ReadonlyMap<string, XmlElement>
 ): boolean {
   const inline = parseInlineStyle(element.getAttribute('style'))
-  const value = (name: string): string | null => element.getAttribute(name) || inline.get(name) || null
+  const value = (name: string): string | null => inline.get(name) || element.getAttribute(name) || null
   if (element.getAttribute('class')) return false
   if (!supportedKeyword(value('display'), ['inline'])) return false
   if (!supportedKeyword(value('visibility'), ['visible'])) return false
@@ -242,10 +242,10 @@ function drawingMlGradient(
   if (!gradient || gradient.stops.length === 0) return '<a:noFill/>'
   const entries = gradient.stops.map((stop, index) => {
     const inline = parseInlineStyle(stop.getAttribute('style'))
-    const color = parseColor(stop.getAttribute('stop-color') || inline.get('stop-color') || '#000000')
+    const color = parseColor(inline.get('stop-color') || stop.getAttribute('stop-color') || '#000000')
       ?? { rgb: '000000', alpha: 1 }
     const stopOpacity = finiteUnit(
-      stop.getAttribute('stop-opacity') || inline.get('stop-opacity') || null,
+      inline.get('stop-opacity') || stop.getAttribute('stop-opacity') || null,
       1
     )
     const offset = gradientOffset(stop.getAttribute('offset'), index, gradient.stops.length)
@@ -269,6 +269,10 @@ function drawingMlGradient(
   ) * 60_000)
   return `<a:gradFill rotWithShape="1"><a:gsLst>${entries}</a:gsLst>` +
     `<a:lin ang="${angle}" scaled="1"/></a:gradFill>`
+}
+
+export function presentationValue(element: XmlElement, name: string): string | null {
+  return parseInlineStyle(element.getAttribute('style')).get(name) || element.getAttribute(name) || null
 }
 
 function parseInlineStyle(value: string | null): Map<string, string> {
@@ -411,7 +415,9 @@ function coordinate(value: string | null, fallback: number): number {
 function finiteUnit(value: string | null, fallback: number): number {
   if (value === null) return fallback
   const number = Number.parseFloat(value)
-  return Number.isFinite(number) ? Math.max(0, Math.min(1, number)) : fallback
+  return Number.isFinite(number)
+    ? Math.max(0, Math.min(1, value.trim().endsWith('%') ? number / 100 : number))
+    : fallback
 }
 
 function finiteNonNegative(value: string | null, fallback: number): number {
