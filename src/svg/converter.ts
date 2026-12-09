@@ -14,14 +14,17 @@ import {
 } from './matrix'
 import { drawingMlEffect } from './effects'
 import { hasLineMarkers } from './markers'
-import { pathToDrawingMlGeometry, toEmu } from './path'
+import { pathToDrawingMlGeometry, SvgPathSyntaxError, toEmu } from './path'
 import {
   DEFAULT_SVG_STYLE,
   drawingMlFill,
   drawingMlStroke,
   presentationValue,
+  parseColor,
   resolveStyle,
   supportsDrawingMlStyle,
+  supportsGradientGeometry,
+  supportedUserLength,
   type SvgStyleContext
 } from './style'
 
@@ -44,6 +47,8 @@ export interface SvgDrawingMlOptions {
   emuPerUnit?: number
   firstShapeId?: number
   vectorGroups?: readonly SvgVectorGroup[]
+  /** Page size in SVG user units; non-identity viewports are retained. */
+  viewport?: { width: number; height: number }
 }
 
 export interface SvgVectorGroup {
@@ -148,11 +153,20 @@ export function convertSvgToDrawingMl(
     unsupportedElementCount: 0,
     warnings: new Set()
   }
-  processElement(root, {
-    matrix: IDENTITY_MATRIX,
-    style: DEFAULT_SVG_STYLE,
-    fromUse: false
-  }, state, true)
+  // Native geometry is expressed in page coordinates. Leave SVGs requiring
+  // an unresolved stylesheet or viewport mapping intact for the SVG renderer.
+  if (hasVisualContent(root) && (
+    containsEmbeddedStylesheet(root) || !identityRootViewport(root, options.viewport)
+  )) {
+    retainResidual(root, countVisualLeaves(root),
+      'An SVG stylesheet or non-identity root viewport remains in the fallback layer.', state, true)
+  } else {
+    processElement(root, {
+      matrix: IDENTITY_MATRIX,
+      style: DEFAULT_SVG_STYLE,
+      fromUse: false
+    }, state, true)
+  }
   const residualHasVisualContent = hasVisualContent(root)
   const layers = materializePaintLayers(document, state, options.vectorGroups ?? [])
   stripResidualLayerAttributes(document)
@@ -192,12 +206,23 @@ function processElement(
 ): boolean {
   const tag = localName(element)
   if (NON_VISUAL_TAGS.has(tag) && !(referenceRoot && tag === 'symbol')) return false
+  if (!supportedGeometryLengths(element)) {
+    return retainResidual(element, countVisualLeaves(element),
+      'SVG geometry with unresolved length or coordinate syntax remains in the fallback layer.', state, mutate)
+  }
   const style = resolveStyle(element, parent.style)
-  const ownMatrix = parseTransformList(element.getAttribute('transform'))
+  let ownMatrix: AffineMatrix
+  try {
+    ownMatrix = parseTransformList(element.getAttribute('transform'))
+  } catch {
+    return retainResidual(element, countVisualLeaves(element),
+      'An unsupported SVG transform remains in the fallback layer.', state, mutate)
+  }
   const matrix = multiplyMatrices(parent.matrix, ownMatrix)
   const context = { matrix, style, fromUse: parent.fromUse }
   const effect = drawingMlEffect(element, state.defs, state.emuPerUnit)
-  if (hasClipOrMask(element) || effect === null) {
+  if (hasClipOrMask(element) || effect === null ||
+    (effect !== '' && (!isTranslation(matrix) || !opaqueSourcePaint(style)))) {
     return retainResidual(
       element,
       countVisualLeaves(element),
@@ -239,12 +264,31 @@ function processElement(
   }
   if (tag === 'use') return convertUse(element, context, state, mutate)
 
+  // Object opacity composites fill and stroke together; separate DrawingML
+  // alpha values would expose an overlap darker than the original.
+  if (tag !== 'line' && style.opacity > 0 && style.opacity < 1 &&
+    style.fill !== 'none' && style.stroke !== 'none' && style.strokeWidth > 0) {
+    return retainResidual(element, 1,
+      'Composited SVG fill and stroke opacity remains in the fallback layer.', state, mutate)
+  }
   const strokeScale = uniformStrokeScale(context.matrix, context.style)
   if (strokeScale === null) {
     return retainResidual(element, 1,
       'A non-uniformly transformed SVG stroke remains in the fallback layer.', state, mutate)
   }
-  const geometry = shapeGeometry(element, context, state)
+  let geometry: ShapeGeometry | null
+  try {
+    geometry = shapeGeometry(element, context, state)
+  } catch (error) {
+    if (!(error instanceof SvgPathSyntaxError)) throw error
+    geometry = null
+  }
+  if (geometry && (!supportsGradientGeometry(style, state.defs, geometry, matrix) ||
+    (tag === 'path' && geometry.xml.includes('<a:cubicBezTo>') &&
+      [style.fill, style.stroke].some((paint) => paint.trim().startsWith('url('))))) {
+    return retainResidual(element, 1,
+      'An SVG gradient with unresolved paint geometry remains in the fallback layer.', state, mutate)
+  }
   if (!geometry) {
     return retainResidual(
       element,
@@ -480,7 +524,9 @@ function shapeGeometry(
     )
   }
   if (tag === 'polygon' || tag === 'polyline') {
-    const numbers = parseNumberList(element.getAttribute('points'))
+    const points = element.getAttribute('points')
+    if (points && !isNumberList(points)) return null
+    const numbers = parseNumberList(points)
     if (numbers.length < 4 || numbers.length % 2 !== 0) return null
     let path = `M ${numbers[0]} ${numbers[1]}`
     for (let index = 2; index < numbers.length; index += 2) {
@@ -880,6 +926,61 @@ function localName(element: XmlElement): string {
   return element.localName || element.tagName.replace(/^.*:/u, '')
 }
 
+const GEOMETRY_LENGTHS: Readonly<Record<string, readonly string[]>> = {
+  rect: ['x', 'y', 'width', 'height', 'rx', 'ry'],
+  circle: ['cx', 'cy', 'r'],
+  ellipse: ['cx', 'cy', 'rx', 'ry'],
+  line: ['x1', 'y1', 'x2', 'y2'],
+  use: ['x', 'y', 'width', 'height']
+}
+
+function supportedGeometryLengths(element: XmlElement): boolean {
+  return (GEOMETRY_LENGTHS[localName(element)] ?? []).every((name) =>
+    supportedUserLength(presentationValue(element, name)))
+}
+
+function containsEmbeddedStylesheet(element: XmlElement): boolean {
+  return localName(element) === 'style' || childElements(element).some(containsEmbeddedStylesheet)
+}
+
+function isNumberList(value: string): boolean {
+  return !value.replace(/[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/giu, '')
+    .replace(/[\s,]+/gu, '')
+}
+
+function identityRootViewport(
+  root: XmlElement,
+  viewport: SvgDrawingMlOptions['viewport']
+): boolean {
+  const source = root.getAttribute('viewBox')
+  if (!source) return true
+  if (!isNumberList(source)) return false
+  const numbers = parseNumberList(source)
+  if (numbers.length !== 4) return false
+  const [x, y, width, height] = numbers as [number, number, number, number]
+  if (x !== 0 || y !== 0 || width <= 0 || height <= 0) return false
+  if (viewport) return Math.abs(viewport.width - width) <= 1e-8 &&
+    Math.abs(viewport.height - height) <= 1e-8
+  const matches = (name: string, dimension: number) => {
+    const value = root.getAttribute(name)
+    return !value || (/^[+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?(?:px|pt)?$/iu.test(value.trim()) &&
+      Math.abs(Number.parseFloat(value) - dimension) <= 1e-8)
+  }
+  return matches('width', width) && matches('height', height)
+}
+
+function opaqueSourcePaint(style: SvgStyleContext): boolean {
+  return style.opacity === 1 && style.fillOpacity === 1 && style.strokeOpacity === 1 &&
+    [style.fill, style.stroke].every((paint) => paint === 'none' || parseColor(paint)?.alpha === 1)
+}
+
+function isTranslation(matrix: AffineMatrix): boolean {
+  return Math.abs(matrix[0] - 1) < 1e-10 &&
+    Math.abs(matrix[1]) < 1e-10 &&
+    Math.abs(matrix[2]) < 1e-10 &&
+    Math.abs(matrix[3] - 1) < 1e-10
+}
+
 function parseNumberList(value: string | null): number[] {
   return [...(value ?? '').matchAll(/[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/giu)]
     .map((match) => Number(match[0]))
@@ -887,7 +988,7 @@ function parseNumberList(value: string | null): number[] {
 }
 
 function finiteAttribute(element: XmlElement, name: string, fallback: number): number {
-  const value = element.getAttribute(name)
+  const value = presentationValue(element, name)
   if (!value) return fallback
   const number = Number.parseFloat(value)
   if (!Number.isFinite(number)) throw new Error(`SVG <${localName(element)}> has invalid ${name}`)

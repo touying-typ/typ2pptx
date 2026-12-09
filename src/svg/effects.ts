@@ -1,6 +1,6 @@
 import type { Element as XmlElement } from '@xmldom/xmldom'
 
-import { parseColor } from './style'
+import { parseColor, presentationValue } from './style'
 
 const DRAWING_ML_EFFECT_SHAPES = new Set([
   'path', 'rect', 'circle', 'ellipse', 'line', 'polygon', 'polyline'
@@ -20,7 +20,7 @@ export function drawingMlEffect(
   defs: ReadonlyMap<string, XmlElement>,
   emuPerUnit: number
 ): string | null {
-  const source = attributeValue(element, 'filter')
+  const source = presentationValue(element, 'filter')
   if (!source || source.trim().toLocaleLowerCase() === 'none') return ''
   if (!DRAWING_ML_EFFECT_SHAPES.has(localName(element))) return null
   const reference = paintReference(source)
@@ -83,8 +83,9 @@ function shadowAlignment(dx: number, dy: number): string {
 function deviation(value: string | null, fallback: number): number | null {
   if (!value) return fallback
   const parts = value.trim().split(/[\s,]+/u).map(Number)
-  return parts.length > 0 && parts.every((part) => Number.isFinite(part) && part >= 0)
-    ? Math.max(...parts)
+  return (parts.length === 1 || parts.length === 2) &&
+    parts.every((part) => Number.isFinite(part) && part >= 0 && part === parts[0])
+    ? parts[0]!
     : null
 }
 
@@ -110,19 +111,6 @@ function unitAttribute(
 
 function effectColor(value: string | null | undefined): string | null {
   return parseColor(value || '#000000')?.rgb ?? null
-}
-
-function attributeValue(element: XmlElement, name: string): string | null {
-  const direct = element.getAttribute(name)
-  if (direct) return direct
-  for (const declaration of element.getAttribute('style')?.split(';') ?? []) {
-    const separator = declaration.indexOf(':')
-    if (separator <= 0) continue
-    if (declaration.slice(0, separator).trim().toLocaleLowerCase() === name) {
-      return declaration.slice(separator + 1).trim()
-    }
-  }
-  return null
 }
 
 function paintReference(value: string): string | null {

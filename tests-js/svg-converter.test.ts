@@ -375,14 +375,17 @@ describe('portable SVG to DrawingML conversion', () => {
           <stop offset="0%" stop-color="red" stop-opacity="20%"/>
           <stop offset="100%" stop-color="blue" style="stop-opacity:75%"/>
         </linearGradient></defs>
-        <rect width="20" height="20" fill="green" opacity="50%" fill-opacity="40%"
-          stroke="black" stroke-opacity="25%"/>
+        <rect width="20" height="20" fill="green" opacity="50%" fill-opacity="40%"/>
+        <rect width="20" height="20" fill="none" opacity="50%" stroke="black" stroke-opacity="25%"/>
+        <rect width="20" height="20" fill="green" opacity="50%" stroke="black"/>
         <rect x="25" width="20" height="20" fill="url(#fade)"/>
         <g fill-opacity="30%"><rect x="50" width="20" height="20" fill="red"
           fill-opacity="70%"/></g>
       </svg>
     `)
-    expect(result.nativeShapeCount).toBe(3)
+    expect(result.nativeShapeCount).toBe(4)
+    expect(result.unsupportedElementCount).toBe(1)
+    expect(result.residualSvg).toContain('fill="green" opacity="50%" stroke="black"')
     expect(result.drawingMl).toContain('<a:alpha val="20000"/>')
     expect(result.drawingMl).toContain('<a:alpha val="12500"/>')
     expect(result.drawingMl).toContain('<a:alpha val="75000"/>')
@@ -501,6 +504,150 @@ describe('portable SVG to DrawingML conversion', () => {
       expect(result.residualSvg).toContain(`fill="url(#${id})"`)
     }
     expect(result.residualSvg).not.toContain('fill="url(#default)"')
+  })
+
+  test('converts compact valid arcs without aborting the presentation', () => {
+    const result = convertSvgToDrawingMl(`
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <path d="M0 0 A10 10 0 01 10 10" fill="none" stroke="red"/>
+        <path d="M0 0 A10 10 0 2 1 10 10"/>
+        <rect width="10" height="10"/>
+      </svg>
+    `)
+    expect(result.nativeShapeCount).toBe(2)
+    expect(result.unsupportedElementCount).toBe(1)
+    expect(result.drawingMl).toContain('<a:cubicBezTo>')
+    expect(result.residualSvg).toContain('A10 10 0 2 1')
+  })
+
+  test('keeps embedded stylesheet artwork and selectors intact as one residual', async () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 60">
+      <style>rect { fill: red } #circle { fill: blue }</style>
+      <rect width="20" height="20"/>
+      <circle id="circle" cx="40" cy="10" r="8"/>
+    </svg>`
+    const result = convertSvgToDrawingMl(svg)
+    expect(result.nativeShapeCount).toBe(0)
+    expect(result.layers).toHaveLength(1)
+    expect(result.residualSvg).toContain('rect { fill: red }')
+    const wasm = readFileSync(createRequire(import.meta.url).resolve('@resvg/resvg-wasm/index_bg.wasm'))
+    const rasterize = createResvgWasmRasterizer(wasm)
+    const render = (source: string) => rasterize({ svg: source, width: 100, height: 60 })
+    expect(await render(result.residualSvg)).toBe(await render(svg))
+    expect(await render(result.residualSvg)).not.toBe(await render(svg.replace(/<style>.*<\/style>/u, '')))
+  })
+
+  test('retains unresolved shape, use and stroke lengths; native unitless and px lengths work', () => {
+    const result = convertSvgToDrawingMl(`
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100">
+        <defs><symbol id="glyph"><rect width="10" height="10"/></symbol></defs>
+        <rect width="50%" height="20"/>
+        <circle r="1em"/>
+        <use href="#glyph" x="25%"/>
+        <path d="M0 0 L10 10" fill="none" stroke="blue" stroke-width="2%"/>
+        <rect width="10" height="20" style="transform:translate(5px)"/>
+        <rect width="10" height="20" style="width:50%;fill:green"/>
+        <rect width="10px" height="20" style="width:15px;fill:red"/>
+      </svg>
+    `, { emuPerUnit: 100 })
+    expect(result.nativeShapeCount).toBe(1)
+    expect(result.unsupportedElementCount).toBe(6)
+    expect(result.drawingMl).toContain('<a:ext cx="1500" cy="2000"/>')
+    for (const source of ['width="50%"', 'r="1em"', 'x="25%"', 'stroke-width="2%"',
+      'transform:translate(5px)', 'width:50%']) {
+      expect(result.residualSvg).toContain(source)
+    }
+  })
+
+  test('retains non-identity root viewBox mappings and keeps matching page viewports native', async () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"
+        viewBox="10 20 200 100"><rect x="10" y="20" width="20" height="20" fill="red"/></svg>`
+    const result = convertSvgToDrawingMl(svg)
+    expect(result.nativeShapeCount).toBe(0)
+    expect(result.residualSvg).toContain('viewBox="10 20 200 100"')
+    const wasm = readFileSync(createRequire(import.meta.url).resolve('@resvg/resvg-wasm/index_bg.wasm'))
+    const rasterize = createResvgWasmRasterizer(wasm)
+    const render = (source: string) => rasterize({ svg: source, width: 200, height: 100 })
+    expect(await render(result.residualSvg)).toBe(await render(svg))
+    expect(await render(result.residualSvg)).not.toBe(await render(svg.replace('10 20 200 100', '0 0 200 100')))
+    const matching = svg.replace('10 20 200 100', '0 0 200 100')
+    expect(convertSvgToDrawingMl(matching, { viewport: { width: 200, height: 100 } }).nativeShapeCount).toBe(1)
+    expect(convertSvgToDrawingMl(matching, { viewport: { width: 400, height: 200 } }).nativeShapeCount).toBe(0)
+    expect(convertSvgToDrawingMl(matching.replace('width="200"', 'width="400"')).nativeShapeCount).toBe(0)
+  })
+
+  test('retains linear gradients with unresolved endpoint spans or shape transforms', () => {
+    const result = convertSvgToDrawingMl(`
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <linearGradient id="full">
+            <stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/>
+          </linearGradient>
+          <linearGradient id="short" href="#full" x1="25%" x2="75%"/>
+          <linearGradient id="diagonal" href="#full" x2="1" y2="1"/>
+          <linearGradient id="reverse" href="#full" x1="1" x2="0"/>
+          <linearGradient id="user" href="#full" gradientUnits="userSpaceOnUse"
+            gradientTransform="scale(20 10)" x1="0" y1="0" x2="1" y2="0"/>
+          <linearGradient id="unresolvedStop" href="#full">
+            <stop offset="0" stop-color="currentColor"/>
+          </linearGradient>
+        </defs>
+        <rect width="20" height="10" fill="url(#full)"/>
+        <rect width="20" height="10" fill="url(#short)"/>
+        <rect width="20" height="10" fill="url(#diagonal)"/>
+        <rect width="20" height="10" fill="url(#reverse)"/>
+        <rect width="20" height="10" fill="url(#full)" transform="rotate(30)"/>
+        <rect width="40" height="10" fill="url(#user)"/>
+        <rect width="20" height="10" fill="url(#unresolvedStop)"/>
+        <path d="M0 0 C10 -20 30 -20 40 0 Z" fill="url(#full)"/>
+      </svg>
+    `)
+    expect(result.nativeShapeCount).toBe(2)
+    expect(result.unsupportedElementCount).toBe(6)
+    expect(result.drawingMl).toContain('<a:lin ang="0"')
+    expect(result.drawingMl).toContain('<a:lin ang="10800000"')
+    for (const id of ['short', 'diagonal', 'user', 'unresolvedStop']) {
+      expect(result.residualSvg).toContain(`fill="url(#${id})"`)
+    }
+    expect(result.residualSvg).toContain('transform="rotate(30)"')
+  })
+
+  test('keeps scaled, rotated and anisotropic shadows in SVG instead of approximating effects', () => {
+    const result = convertSvgToDrawingMl(`
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <filter id="shadow"><feDropShadow dx="2" dy="3" stdDeviation="2"/></filter>
+          <filter id="anisotropic"><feDropShadow stdDeviation="2 4"/></filter>
+        </defs>
+        <g transform="scale(10)"><rect width="20" height="10" filter="url(#shadow)"/></g>
+        <rect width="20" height="10" filter="url(#shadow)" transform="rotate(30)"/>
+        <rect width="20" height="10" filter="url(#anisotropic)"/>
+        <rect width="20" height="10" filter="url(#shadow)" opacity="0.5"/>
+        <rect width="20" height="10" filter="url(#shadow)" transform="translate(30 0)"/>
+      </svg>
+    `)
+    expect(result.nativeShapeCount).toBe(1)
+    expect(result.unsupportedElementCount).toBe(4)
+    expect(result.drawingMl.match(/<a:outerShdw/gu)).toHaveLength(1)
+    expect(result.residualSvg).toContain('transform="scale(10)"')
+    expect(result.residualSvg).toContain('transform="rotate(30)"')
+    expect(result.residualSvg).toContain('filter="url(#anisotropic)"')
+  })
+
+  test('normalizes RGB channel percentages independently of alpha', () => {
+    const result = convertSvgToDrawingMl(`
+      <svg xmlns="http://www.w3.org/2000/svg">
+        <rect width="20" height="10" fill="rgb(100 50 0 / 50%)"/>
+        <rect width="20" height="10" fill="rgba(100%,50%,0%,0.25)"/>
+        <rect width="20" height="10" fill="rgb(100% 50 0 / 20%)"/>
+        <rect width="20" height="10" fill="#1238"/>
+      </svg>
+    `)
+    expect(result.nativeShapeCount).toBe(4)
+    expect(result.drawingMl).toContain('<a:srgbClr val="643200"><a:alpha val="50000"/>')
+    expect(result.drawingMl).toContain('<a:srgbClr val="FF8000"><a:alpha val="25000"/>')
+    expect(result.drawingMl).toContain('<a:srgbClr val="FF3200"><a:alpha val="20000"/>')
+    expect(result.drawingMl).toContain('<a:srgbClr val="112233"><a:alpha val="53333"/>')
   })
 
   test('rejects XML with parser errors or external use references', () => {

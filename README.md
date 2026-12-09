@@ -32,9 +32,9 @@ The portable pipeline currently preserves:
   relying on PowerPoint's repair tolerance;
 - simple inline math as Cambria Math text and compiler-identified complex formulas as grouped curves;
 - rectangles, original PNG/JPEG/GIF images, external links, slide links, and speaker notes;
-- SVG paths, lines, polygons, ellipses, solid/linear fills, default centered radial fills, opacity, strokes, and dash patterns;
-- non-default radial gradients, nested SVG viewports, and multi-object composited group opacity are retained as residual SVG;
-- direct SVG drop shadows and endpoint-anchored, auto-oriented `context-stroke` triangle markers;
+- SVG paths, lines, polygons, ellipses, solid fills, full-span axial linear fills, default centered radial fills, opacity, strokes, and dash patterns;
+- non-default gradient geometry, unresolved stylesheets and length units, non-identity or nested SVG viewports, and composited opacity are retained as residual SVG;
+- directly representable SVG drop shadows and endpoint-anchored, auto-oriented `context-stroke` triangle markers;
 - compiler-provided paint order across editable objects and fallback SVG segments, plus the original
   SVG order inside every segment;
 - an SVG source plus a PNG compatibility image for each residual layer.

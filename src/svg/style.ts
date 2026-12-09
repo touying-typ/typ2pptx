@@ -81,6 +81,16 @@ export function supportsDrawingMlStyle(
   const inline = parseInlineStyle(element.getAttribute('style'))
   const value = (name: string): string | null => inline.get(name) || element.getAttribute(name) || null
   if (element.getAttribute('class')) return false
+  const supportedInline = new Set([
+    'fill', 'stroke', 'stroke-width', 'opacity', 'fill-opacity', 'stroke-opacity',
+    'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'stroke-dashoffset',
+    'display', 'visibility', 'fill-rule', 'clip-rule', 'stroke-miterlimit',
+    'vector-effect', 'paint-order', 'mix-blend-mode', 'isolation', 'clip-path', 'mask',
+    'filter', 'x', 'y', 'width', 'height', 'rx', 'ry', 'r', 'cx', 'cy'
+  ])
+  if ([...inline.keys()].some((name) => !supportedInline.has(name))) return false
+  if (!supportedUserLength(value('stroke-width')) ||
+    !supportedUserLength(value('stroke-dashoffset'))) return false
   if (!supportedKeyword(value('display'), ['inline'])) return false
   if (!supportedKeyword(value('visibility'), ['visible'])) return false
   if (!supportedKeyword(value('fill-rule'), ['nonzero'])) return false
@@ -202,6 +212,12 @@ export function parseColor(value: string): { rgb: string; alpha: number } | null
     if (/^[0-9a-f]{3}$/u.test(hex)) {
       return { rgb: [...hex].map((part) => part + part).join('').toLocaleUpperCase(), alpha: 1 }
     }
+    if (/^[0-9a-f]{4}$/u.test(hex)) {
+      return {
+        rgb: [...hex.slice(0, 3)].map((part) => part + part).join('').toLocaleUpperCase(),
+        alpha: Number.parseInt(hex[3]! + hex[3]!, 16) / 255
+      }
+    }
     if (/^[0-9a-f]{6}$/u.test(hex)) return { rgb: hex.toLocaleUpperCase(), alpha: 1 }
     if (/^[0-9a-f]{8}$/u.test(hex)) {
       return {
@@ -211,21 +227,28 @@ export function parseColor(value: string): { rgb: string; alpha: number } | null
     }
     return null
   }
-  const rgb = normalized.match(/^rgba?\(\s*([\d.]+)%?[,\s]+([\d.]+)%?[,\s]+([\d.]+)%?(?:[,/\s]+([\d.]+)%?)?\s*\)$/u)
+  const rgb = normalized.match(/^rgba?\((.*)\)$/u)
   if (rgb) {
-    const percentage = normalized.slice(0, normalized.indexOf(')')).includes('%')
-    const channel = (index: number) => Math.max(0, Math.min(255, Math.round(
-      Number(rgb[index] ?? 0) * (percentage ? 2.55 : 1)
+    const source = rgb[1]!.trim()
+    const parts = source.includes(',')
+      ? source.split(',').map((part) => part.trim())
+      : (() => {
+          const [components, alpha, ...extra] = source.split('/')
+          return extra.length ? [] : [
+            ...components!.trim().split(/\s+/u), ...(alpha === undefined ? [] : [alpha.trim()])
+          ]
+        })()
+    if (parts.length < 3 || parts.length > 4 || !parts.every(isNumericPercentage)) return null
+    const channel = (part: string) => Math.max(0, Math.min(255, Math.round(
+      part.endsWith('%') ? Number.parseFloat(part) * 255 / 100 : Number.parseFloat(part)
     )))
-    const alphaSource = rgb[4]
-    const alpha = alphaSource === undefined
-      ? 1
-      : Math.max(0, Math.min(1, Number(alphaSource) / (normalized.includes(`${alphaSource}%`) ? 100 : 1)))
+    const alphaSource = parts[3]
+    const alpha = alphaSource === undefined ? 1 : Math.max(0, Math.min(1,
+      Number.parseFloat(alphaSource) / (alphaSource.endsWith('%') ? 100 : 1)))
     return {
-      rgb: [channel(1), channel(2), channel(3)]
+      rgb: parts.slice(0, 3).map(channel)
         .map((part) => part.toString(16).padStart(2, '0'))
-        .join('')
-        .toLocaleUpperCase(),
+        .join('').toLocaleUpperCase(),
       alpha
     }
   }
@@ -240,7 +263,8 @@ function drawingMlGradient(
 ): string {
   const gradient = resolveGradient(element, defs)
   if (!gradient || gradient.stops.length === 0) return '<a:noFill/>'
-  const entries = gradient.stops.map((stop, index) => {
+  let previousOffset = 0
+  const entries = gradient.stops.map((stop) => {
     const inline = parseInlineStyle(stop.getAttribute('style'))
     const color = parseColor(inline.get('stop-color') || stop.getAttribute('stop-color') || '#000000')
       ?? { rgb: '000000', alpha: 1 }
@@ -248,7 +272,8 @@ function drawingMlGradient(
       inline.get('stop-opacity') || stop.getAttribute('stop-opacity') || null,
       1
     )
-    const offset = gradientOffset(stop.getAttribute('offset'), index, gradient.stops.length)
+    const offset = Math.max(previousOffset, gradientOffset(stop.getAttribute('offset')))
+    previousOffset = offset
     return `<a:gs pos="${offset}"><a:srgbClr val="${color.rgb}">${alphaXml(
       color.alpha * opacity * stopOpacity
     )}</a:srgbClr></a:gs>`
@@ -307,22 +332,76 @@ function isSupportedGradient(
 ): boolean {
   const gradient = resolveGradient(element, defs)
   if (!gradient || gradient.stops.length === 0 || gradient.spread !== 'pad') return false
+  if (!gradient.stops.every((stop) =>
+    parseColor(presentationValue(stop, 'stop-color') ?? '#000000') !== null &&
+    supportedOpacity(presentationValue(stop, 'stop-opacity')) &&
+    (stop.getAttribute('offset') === null || isNumericPercentage(stop.getAttribute('offset')!.trim()))
+  )) return false
   if (gradient.kind === 'radialGradient') {
     return gradient.units === 'objectBoundingBox' &&
       !gradient.hasTransform &&
       !['fx', 'fy', 'fr'].some((name) => gradient.attribute(name)) &&
       ['cx', 'cy', 'r'].every((name) => isDefaultRadialCoordinate(gradient.attribute(name)))
   }
+  if (!linearAxis(gradient)) return false
   if (gradient.units === 'objectBoundingBox') return !gradient.hasTransform
-  if (gradient.units !== 'userSpaceOnUse' || !isPositiveAxisScale(gradient.transform)) {
-    return false
+  return gradient.units === 'userSpaceOnUse' && isPositiveAxisScale(gradient.transform) &&
+    ['x1', 'y1', 'x2', 'y2'].every((name) => {
+      const value = gradient.attribute(name)
+      return value !== null && !value.includes('%') && isNumericPercentage(value.trim())
+    })
+}
+
+interface Bounds { x: number; y: number; width: number; height: number }
+
+function linearAxis(gradient: ResolvedGradient): 'x' | 'y' | null {
+  const names = ['x1', 'y1', 'x2', 'y2']
+  const defaults = [0, 0, 1, 0]
+  const coordinates = names.map((name, index) => {
+    const value = gradient.attribute(name)
+    return value === null ? defaults[index]! :
+      isNumericPercentage(value.trim()) ? coordinate(value, 0) : Number.NaN
+  })
+  const [x1, y1, x2, y2] = coordinates as [number, number, number, number]
+  if (!coordinates.every((value) => Number.isFinite(value) && value >= 0 && value <= 1)) return null
+  if (y1 === y2 && Math.min(x1, x2) === 0 && Math.max(x1, x2) === 1) return 'x'
+  if (x1 === x2 && Math.min(y1, y2) === 0 && Math.max(y1, y2) === 1) return 'y'
+  return null
+}
+
+/** DrawingML's angle-only linear fill represents full axial spans, not arbitrary endpoints. */
+export function supportsGradientGeometry(
+  style: SvgStyleContext,
+  defs: ReadonlyMap<string, XmlElement>,
+  bounds: Bounds,
+  matrix: AffineMatrix
+): boolean {
+  for (const paint of [style.fill, style.stroke]) {
+    const reference = paintReference(paint)
+    if (!reference) continue
+    const target = defs.get(reference)
+    const gradient = target ? resolveGradient(target, defs) : null
+    if (!gradient) return false
+    // Native paths have already had their geometry transformed. Preserve paint
+    // only for positive axis transforms; rotation/skew/reflection needs an
+    // additional paint-space transform not currently represented.
+    if (!(matrix[0] > 0 && matrix[3] > 0 &&
+      Math.abs(matrix[1]) < 1e-10 && Math.abs(matrix[2]) < 1e-10)) return false
+    if (gradient.kind !== 'linearGradient' || gradient.units === 'objectBoundingBox') continue
+    const axis = linearAxis(gradient)
+    if (!axis) return false
+    const start = applyMatrix(matrix, ...applyMatrix(gradient.transform,
+      coordinate(gradient.attribute('x1'), 0), coordinate(gradient.attribute('y1'), 0)))
+    const end = applyMatrix(matrix, ...applyMatrix(gradient.transform,
+      coordinate(gradient.attribute('x2'), 1), coordinate(gradient.attribute('y2'), 0)))
+    const index = axis === 'x' ? 0 : 1
+    const minimum = axis === 'x' ? bounds.x : bounds.y
+    const extent = axis === 'x' ? bounds.width : bounds.height
+    const tolerance = Math.max(1e-8, extent * 1e-8)
+    if (Math.abs(Math.min(start[index], end[index]) - minimum) > tolerance ||
+      Math.abs(Math.max(start[index], end[index]) - minimum - extent) > tolerance) return false
   }
-  return [
-    coordinate(gradient.attribute('x1'), 0),
-    coordinate(gradient.attribute('y1'), 0),
-    coordinate(gradient.attribute('x2'), 1),
-    coordinate(gradient.attribute('y2'), 0)
-  ].every((value) => value >= 0 && value <= 1)
+  return true
 }
 
 // The fixed DrawingML path fill represents only the centered default radius.
@@ -395,10 +474,22 @@ function supportedKeyword(value: string | null, allowed: readonly string[]): boo
   return value === null || allowed.includes(value.trim().toLocaleLowerCase())
 }
 
+export function supportedUserLength(value: string | null): boolean {
+  return value === null || (
+    /^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?(?:px)?$/iu.test(value.trim()) &&
+    Number.isFinite(Number.parseFloat(value))
+  )
+}
+
+function isNumericPercentage(value: string): boolean {
+  return /^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?%?$/iu.test(value) &&
+    Number.isFinite(Number.parseFloat(value))
+}
+
 function supportedOpacity(value: string | null): boolean {
   if (value === null) return true
+  if (!isNumericPercentage(value.trim())) return false
   const number = Number.parseFloat(value)
-  if (!Number.isFinite(number)) return false
   const normalized = value.includes('%') ? number / 100 : number
   return normalized >= 0 && normalized <= 1
 }
@@ -408,8 +499,8 @@ function alphaXml(value: number): string {
   return alpha < 0.99999 ? `<a:alpha val="${Math.round(alpha * 100_000)}"/>` : ''
 }
 
-function gradientOffset(value: string | null, index: number, length: number): number {
-  if (!value) return length <= 1 ? 0 : Math.round(index * 100_000 / (length - 1))
+function gradientOffset(value: string | null): number {
+  if (!value) return 0
   const number = Number.parseFloat(value)
   if (!Number.isFinite(number)) return 0
   return Math.round(Math.max(0, Math.min(1, value.includes('%') ? number / 100 : number)) * 100_000)

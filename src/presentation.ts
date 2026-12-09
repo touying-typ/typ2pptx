@@ -112,7 +112,8 @@ export async function createEditablePptx(
       const converted = convertSvgToDrawingMl(paint.svg, {
         emuPerUnit: 12_700,
         firstShapeId: 1_000_000 + fallbackLayerNumber * 100_001,
-        vectorGroups: page.vectorGroups
+        vectorGroups: page.vectorGroups,
+        viewport: { width: page.width, height: page.height }
       })
       nativeVectorShapeCount += converted.nativeShapeCount
       pageHasResidual ||= converted.residualHasVisualContent

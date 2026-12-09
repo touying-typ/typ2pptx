@@ -36,6 +36,20 @@ describe('portable SVG path conversion', () => {
     expect(geometry.xml).not.toContain('NaN')
   })
 
+  test('parses compact arc flags and repeated arc coordinates contextually', () => {
+    const compact = 'M0 0 A10 10 0 01 10 10 5 5 0 1015 15 a4 4 0 01-4-4'
+    expect(parseSvgPath(compact)).toEqual([
+      { command: 'M', values: [0, 0] },
+      { command: 'A', values: [10, 10, 0, 0, 1, 10, 10] },
+      { command: 'A', values: [5, 5, 0, 1, 0, 15, 15] },
+      { command: 'a', values: [4, 4, 0, 0, 1, -4, -4] }
+    ])
+    expect(pathToDrawingMlGeometry(compact)).toEqual(pathToDrawingMlGeometry(
+      'M0 0 A10 10 0 0 1 10 10 5 5 0 1 0 15 15 a4 4 0 0 1 -4 -4'
+    ))
+    expect(() => parseSvgPath('M0 0 A10 10 0 2 1 10 10')).toThrow('invalid flag')
+  })
+
   test('applies an affine matrix before calculating exact geometry bounds', () => {
     const geometry = pathToDrawingMlGeometry('M 0 0 L 10 0 L 10 20 Z', {
       emuPerUnit: 12_700,

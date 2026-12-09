@@ -20,60 +20,72 @@ const ARGUMENT_COUNTS: Readonly<Record<string, number>> = {
   C: 6, c: 6, S: 4, s: 4, Q: 4, q: 4, T: 2, t: 2,
   A: 7, a: 7, Z: 0, z: 0
 }
-const TOKEN_PATTERN = /[MmLlHhVvCcSsQqTtAaZz]|[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gu
-const COMMAND_PATTERN = /^[MmLlHhVvCcSsQqTtAaZz]$/u
+const NUMBER_PATTERN = /[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/iyu
+const SEPARATOR_PATTERN = /[\s,]*/yu
 const MAX_PATH_COMMANDS = 200_000
 
+export class SvgPathSyntaxError extends Error {}
+
 export function parseSvgPath(value: string): SvgPathCommand[] {
-  if (!value.trim()) return []
-  const tokens = value.match(TOKEN_PATTERN) ?? []
-  const ignored = value.replace(TOKEN_PATTERN, '').replace(/[\s,]+/gu, '')
-  if (ignored) throw new Error('SVG path contains unsupported syntax')
   const commands: SvgPathCommand[] = []
+  let cursor = 0
   let command: string | undefined
   let values: number[] = []
+  let needsCoordinates = false
 
-  const flush = () => {
-    if (!command) return
-    const count = ARGUMENT_COUNTS[command]
-    if (count === undefined) throw new Error(`Unsupported SVG path command: ${command}`)
-    if (count === 0) {
-      if (values.length > 0) throw new Error(`SVG ${command} command cannot contain coordinates`)
-      commands.push({ command, values: [] })
-      return
-    }
-    if (values.length === 0 || values.length % count !== 0) {
-      throw new Error(`SVG ${command} command has an invalid coordinate count`)
-    }
-    for (let index = 0; index < values.length; index += count) {
-      const current = command === 'M' && index > 0
-        ? 'L'
-        : command === 'm' && index > 0
-          ? 'l'
-          : command
-      commands.push({ command: current, values: values.slice(index, index + count) })
-      if (commands.length > MAX_PATH_COMMANDS) throw new Error('SVG path exceeds the command budget')
-    }
-    values = []
+  const append = (name: string, coordinates: number[]) => {
+    commands.push({ command: name, values: coordinates })
+    if (commands.length > MAX_PATH_COMMANDS) throw new Error('SVG path exceeds the command budget')
   }
-
-  for (const token of tokens) {
-    if (COMMAND_PATTERN.test(token)) {
-      flush()
+  while (cursor < value.length) {
+    SEPARATOR_PATTERN.lastIndex = cursor
+    SEPARATOR_PATTERN.exec(value)
+    cursor = SEPARATOR_PATTERN.lastIndex
+    if (cursor >= value.length) break
+    const token = value[cursor]!
+    if (Object.hasOwn(ARGUMENT_COUNTS, token)) {
+      if (values.length !== 0 || needsCoordinates) {
+        throw new SvgPathSyntaxError('SVG path has an invalid coordinate count')
+      }
+      if (commands.length === 0 && token !== 'M' && token !== 'm') {
+        throw new SvgPathSyntaxError('SVG path must begin with a moveto')
+      }
       command = token
-      values = []
-      if ((ARGUMENT_COUNTS[command] ?? -1) === 0) {
-        flush()
+      needsCoordinates = ARGUMENT_COUNTS[command] !== 0
+      cursor += 1
+      if (ARGUMENT_COUNTS[command] === 0) {
+        append(command, [])
         command = undefined
       }
       continue
     }
-    if (!command) throw new Error('SVG path coordinate appears before a command')
-    const number = Number(token)
-    if (!Number.isFinite(number)) throw new Error('SVG path contains a non-finite number')
+    if (!command) throw new SvgPathSyntaxError('SVG path coordinate appears before a command')
+    const count = ARGUMENT_COUNTS[command]!
+    // Arc flags are single bits, not general numbers. Compact SVG can put
+    // both flags and the next coordinate together without separators.
+    let number: number
+    if ((command === 'A' || command === 'a') && (values.length === 3 || values.length === 4)) {
+      if (token !== '0' && token !== '1') throw new SvgPathSyntaxError('SVG arc has an invalid flag')
+      number = Number(token)
+      cursor += 1
+    } else {
+      NUMBER_PATTERN.lastIndex = cursor
+      const match = NUMBER_PATTERN.exec(value)
+      if (!match) throw new SvgPathSyntaxError('SVG path contains unsupported syntax')
+      number = Number(match[0])
+      cursor = NUMBER_PATTERN.lastIndex
+      if (!Number.isFinite(number)) throw new SvgPathSyntaxError('SVG path contains a non-finite number')
+    }
     values.push(number)
+    if (values.length === count) {
+      append(command, values)
+      needsCoordinates = false
+      values = []
+      if (command === 'M') command = 'L'
+      if (command === 'm') command = 'l'
+    }
   }
-  flush()
+  if (values.length !== 0 || needsCoordinates) throw new SvgPathSyntaxError('SVG path has an invalid coordinate count')
   return commands
 }
 
@@ -186,14 +198,14 @@ export function pathToDrawingMlGeometry(
   options: DrawingMlPathOptions = {}
 ): DrawingMlPathGeometry {
   const commands = normalizeSvgPath(parseSvgPath(value))
-  if (commands.length === 0) throw new Error('SVG path has no drawable commands')
+  if (commands.length === 0) throw new SvgPathSyntaxError('SVG path has no drawable commands')
   const matrix = options.transform ?? IDENTITY_MATRIX
   const transformed = commands.map((item) => ({
     command: item.command,
     values: transformCommand(item, matrix)
   }))
   const points = transformed.flatMap(commandPoints)
-  if (points.length === 0) throw new Error('SVG path has no finite geometry')
+  if (points.length === 0) throw new SvgPathSyntaxError('SVG path has no finite geometry')
   const xs = points.map(([x]) => x)
   const ys = points.map(([, y]) => y)
   const x = Math.min(...xs)
