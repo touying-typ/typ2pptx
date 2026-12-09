@@ -117,19 +117,24 @@ class TestChinesePPTXOutput:
     def test_chinese_title_has_larger_font(self, chinese_test_pptx):
         """Chinese title should have a larger font size than body text."""
         prs = Presentation(chinese_test_pptx)
-        slide1 = prs.slides[1]
-        title_sizes = []
-        body_sizes = []
-        for shape in slide1.shapes:
-            if shape.has_text_frame:
-                for p in shape.text_frame.paragraphs:
-                    for run in p.runs:
-                        if run.font.size:
-                            if "中文" in run.text or "测试" in run.text:
-                                title_sizes.append(run.font.size)
-                            elif "typ2pptx" in run.text or "中文支持" in run.text:
-                                body_sizes.append(run.font.size)
-        if title_sizes and body_sizes:
-            assert max(title_sizes) > max(body_sizes), (
-                f"Title size {max(title_sizes)} should be > body size {max(body_sizes)}"
-            )
+        # The first slide is the section title. Slide 1 repeats that section
+        # name in a small header and has a separate body paragraph. Identify
+        # the actual paragraphs instead of matching arbitrary CJK run fragments:
+        # font fallback may split the same paragraph differently across OSes.
+        def paragraph_sizes(slide, expected):
+            sizes = []
+            for shape in slide.shapes:
+                if shape.has_text_frame:
+                    for paragraph in shape.text_frame.paragraphs:
+                        text = "".join(run.text for run in paragraph.runs).strip()
+                        if "".join(text.split()) == "".join(expected.split()):
+                            sizes.extend(run.font.size for run in paragraph.runs if run.font.size)
+            return sizes
+
+        title_sizes = paragraph_sizes(prs.slides[0], "中文测试")
+        body_sizes = paragraph_sizes(prs.slides[1], "typ2pptx 中文支持测试")
+        assert title_sizes, "Section title not found in PPTX"
+        assert body_sizes, "Body paragraph not found in PPTX"
+        assert max(title_sizes) > max(body_sizes), (
+            f"Title size {max(title_sizes)} should be > body size {max(body_sizes)}"
+        )
