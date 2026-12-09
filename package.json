@@ -33,5 +33,15 @@
     "src",
     "README.md",
     "LICENSE"
-  ]
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/touying-typ/typ2pptx.git"
+  },
+  "homepage": "https://github.com/touying-typ/typ2pptx#readme",
+  "bugs": {
+    "url": "https://github.com/touying-typ/typ2pptx/issues"
+  },
+  "packageManager": "pnpm@11.9.0"
 }

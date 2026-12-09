@@ -7,9 +7,9 @@
 
 Convert [Typst](https://typst.app/) presentations (using the [Touying](https://github.com/touying-typ/touying) framework) to editable PowerPoint (.pptx) files.
 
-## Portable Web core (Tylina fork)
+## Portable TypeScript core (experimental)
 
-This fork also contains `@typ2pptx/core`, a TypeScript conversion and OOXML writer that runs in a
+This repository also contains `@typ2pptx/core`, a TypeScript conversion and OOXML writer that runs in a
 browser Worker, Electron renderer, or Node host. It has no Python runtime dependency. A host compiler
 supplies a bounded presentation model derived from the real Typst frame; the portable core owns
 PowerPoint packaging and conversion of supported SVG artwork to native DrawingML.
@@ -57,7 +57,7 @@ const artifact = await createEditablePptx({
 })
 ```
 
-The existing Python CLI remains supported and is the upstream behavioral reference. Tylina's portable
+The existing Python CLI remains supported and is the behavioral reference. The portable
 path does not call it and has no Python runtime dependency. Its model must mark every text run as a
 compiler-owned line/native paragraph box or as explicitly isolated. The portable writer never
 geometry-merges text. Proven consecutive fixed lines may share one text box without becoming
@@ -305,7 +305,7 @@ typ2pptx    -->  PowerPoint (.pptx)
 ### Portable core
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
 pnpm typecheck
 pnpm test
 ```
