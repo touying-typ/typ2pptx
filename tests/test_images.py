@@ -1,6 +1,8 @@
 """Tests for embedded image handling."""
-import pytest
+import base64
 from io import BytesIO
+
+import pytest
 from pptx import Presentation
 from PIL import Image
 
@@ -52,6 +54,46 @@ def _find_slide_with_text(prs, text_needle):
         if text_needle.lower() in all_text.lower():
             return slide
     return None
+
+
+@pytest.mark.parametrize("source", ["embedded-webp", "external-webp", "external-png"])
+def test_image_embedding_as_png(tmp_path, source):
+    """Keep the original pixels, transparency and placement in PowerPoint."""
+    from typ2pptx.core.converter import EMU_PER_PX, TypstSVGConverter
+
+    image = Image.new("RGBA", (2, 1), (10, 20, 30, 255))
+    image.putpixel((1, 0), (40, 50, 60, 128))
+    if source == "embedded-webp":
+        webp = BytesIO()
+        image.save(webp, "WEBP", lossless=True)
+        encoded = base64.b64encode(webp.getvalue()).decode("ascii")
+        reference = f'xlink:href="data:image/webp;base64,{encoded}"'
+    else:
+        name = "picture.WEBP" if source == "external-webp" else "picture.png"
+        image.save(tmp_path / name, lossless=True)
+        reference = f'href="{name}"'
+
+    svg = tmp_path / "slide.svg"
+    svg.write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" '
+        'xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 960 540">'
+        f'<image x="10" y="20" width="80" height="40" {reference}/>'
+        '</svg>',
+        encoding="utf-8",
+    )
+    output = tmp_path / "slide.pptx"
+    TypstSVGConverter().convert(str(svg), str(output))
+
+    slide = Presentation(str(output)).slides[0]
+    assert len(slide.shapes) == 1
+    picture = slide.shapes[0]
+    assert (picture.left, picture.top, picture.width, picture.height) == (
+        10 * EMU_PER_PX, 20 * EMU_PER_PX, 80 * EMU_PER_PX, 40 * EMU_PER_PX,
+    )
+    with Image.open(BytesIO(picture.image.blob)) as result:
+        assert result.format == "PNG"
+        assert result.size == image.size
+        assert result.convert("RGBA").tobytes() == image.tobytes()
 
 
 class TestImageSVGParsing:
