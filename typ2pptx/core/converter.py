@@ -995,6 +995,7 @@ class TypstSVGConverter:
         self.config = config or ConversionConfig()
         self._emu_per_px = self.config.resolved_emu_per_px()
         self._svg_data: Optional[TypstSVGData] = None
+        self._svg_dir = Path()
 
     def convert(self, svg_path: str, output_path: str,
                 speaker_notes: Optional[Dict[int, str]] = None) -> str:
@@ -1010,6 +1011,7 @@ class TypstSVGConverter:
         """
         # Parse the SVG
         self._svg_data = parse_typst_svg(svg_path)
+        self._svg_dir = Path(svg_path).parent
 
         if self.config.verbose:
             print(f"Parsed SVG: {len(self._svg_data.pages)} pages, "
@@ -1613,10 +1615,21 @@ class TypstSVGConverter:
         img_stream = BytesIO(png_data)
         slide.shapes.add_picture(img_stream, left_emu, top_emu, width_emu, height_emu)
 
+    @staticmethod
+    def _webp_to_png(source) -> BytesIO:
+        """Encode the first frame as PNG since python-pptx cannot embed WebP."""
+        from PIL import Image
+
+        stream = BytesIO()
+        with Image.open(source) as image:
+            image.save(stream, format='PNG')
+        stream.seek(0)
+        return stream
+
     def _add_image(self, elem, slide, dx, dy, sx, sy, svg_data):
         """Add an image to the slide.
 
-        Handles PNG, JPEG, GIF images directly.
+        Handles PNG, JPEG and GIF directly, and converts WebP to PNG.
         SVG and PDF images are rasterized to PNG via the typst Python package
         with transparent background before embedding.
         """
@@ -1656,6 +1669,8 @@ class TypstSVGConverter:
                     if not png_data:
                         return
                     img_stream = BytesIO(png_data)
+                elif fmt == 'webp':
+                    img_stream = self._webp_to_png(BytesIO(data))
                 else:
                     # PNG, JPEG, GIF, etc. - pass directly
                     img_stream = BytesIO(data)
@@ -1668,7 +1683,7 @@ class TypstSVGConverter:
             img_path = Path(href)
             if not img_path.is_absolute():
                 # Try relative to SVG directory
-                img_path = Path(svg_data.defs.get('__svg_dir', '')) / href
+                img_path = Path(svg_data.defs.get('__svg_dir', self._svg_dir)) / img_path
             if img_path.exists():
                 suffix = img_path.suffix.lower()
                 if suffix in ('.svg', '.pdf'):
@@ -1683,13 +1698,13 @@ class TypstSVGConverter:
                     if not png_data:
                         return
                     img_stream = BytesIO(png_data)
-                    slide.shapes.add_picture(
-                        img_stream, left_emu, top_emu, width_emu, height_emu
-                    )
+                elif suffix == '.webp':
+                    img_stream = self._webp_to_png(img_path)
                 else:
-                    slide.shapes.add_picture(
-                        str(img_path), left_emu, top_emu, width_emu, height_emu
-                    )
+                    img_stream = str(img_path)
+                slide.shapes.add_picture(
+                    img_stream, left_emu, top_emu, width_emu, height_emu
+                )
 
     def _add_path(self, elem, slide, dx, dy, sx, sy, page_data):
         """Add a path shape to the slide as native DrawingML custom geometry.
